@@ -41,10 +41,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { accountByToken } from "@/lib/db";
 import type { PermissionKey } from "@/lib/rbac";
-import { SESSION_COOKIE } from "@/lib/session";
+import { extractBearerToken, SESSION_COOKIE, verifySessionToken } from "@/lib/session";
 
 /** Endpoints reachable without a session (see policy above). */
-const PUBLIC_PATHS = new Set(["/login", "/api/auth/login", "/api/auth/logout"]);
+const PUBLIC_PATHS = new Set(["/login", "/api/auth/login", "/api/auth/logout", "/api/tablet/login"]);
 const PUBLIC_PREFIXES = [
   "/api/biometrics/push",
   "/iclock",
@@ -114,7 +114,14 @@ function fallbackLanding(permissions: Record<string, boolean>): string {
 
 export async function proxy(request: NextRequest): Promise<NextResponse> {
   const { pathname } = request.nextUrl;
-  const account = await accountByToken(request.cookies.get(SESSION_COOKIE)?.value);
+  const cookieToken = request.cookies.get(SESSION_COOKIE)?.value;
+  const isTabletApi = pathname.startsWith("/api/tablet/");
+  const bearerToken = !cookieToken && isTabletApi ? extractBearerToken(request) : null;
+  const tokenToCheck = cookieToken || bearerToken;
+  const claims = verifySessionToken(tokenToCheck);
+  // Tablet kiosk tokens are scoped exclusively to /api/tablet/*.
+  const scopedOut = !isTabletApi && claims?.kind === "tablet";
+  const account = scopedOut ? null : await accountByToken(tokenToCheck);
 
   // ── /login handling ──────────────
   if (pathname === "/login") {

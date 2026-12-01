@@ -31,5 +31,5 @@
     ".next/dev/types/**/*.ts",
     "**/*.mts"
   ],
-  "exclude": ["node_modules", "mobile", "mineazy-network"]
+  "exclude": ["node_modules", "mobile", "tablet-mobile", "mineazy-network"]
 }

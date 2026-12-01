@@ -1,0 +1,51 @@
+{
+  "expo": {
+    "name": "BioBridge Tablet",
+    "slug": "biobridge-tablet",
+    "version": "1.0.0",
+    "orientation": "default",
+    "scheme": "biobridge-tablet",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/adaptive-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0a0a0a"
+    },
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0a0a0a",
+    "primaryColor": "#00e676",
+    "ios": {
+      "bundleIdentifier": "com.mineeazy.tabletstation",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.mineeazy.tabletstation",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0a0a0a",
+        "monochromeImage": "./assets/monochrome-icon.png"
+      },
+      "permissions": [
+        "INTERNET",
+        "ACCESS_NETWORK_STATE",
+        "VIBRATE",
+        "WAKE_LOCK"
+      ],
+      "blockedPermissions": [
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_BACKGROUND_LOCATION"
+      ],
+      "predictiveBackGestureEnabled": false
+    },
+    "plugins": [
+      "./plugins/withAndroidCleartext",
+      "./plugins/withTabletKiosk"
+    ],
+    "extra": {
+      "apiUrl": "https://biobridge-attendance.vercel.app",
+      "mobileKey": "biobridge-mobile"
+    }
+  }
+}

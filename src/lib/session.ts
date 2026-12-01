@@ -29,6 +29,13 @@ export const SESSION_COOKIE = "biobridge_session";
 /** Sessions live for a working day (+buffer), then force a fresh login. */
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
+/** Persistent kiosk sessions on mounted work tablets stay signed in for 1 year. */
+export const TABLET_SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 365 days
+
+/** Offline tablet punches older than 30 days or >5 minutes in the future fall back to server time. */
+const MAX_OFFLINE_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
 /** Used only when ADMIN_PASSWORD is unset — see .env.example. */
 export const DEFAULT_ADMIN_PASSWORD = "admin";
 
@@ -56,25 +63,43 @@ export function checkPassword(candidate: string): boolean {
 }
 
 /** Build a fresh signed session token + its expiry (epoch ms). */
-export function createSessionToken(account: {
-  accountId: number;
-  name: string;
-  email: string;
-  levelName: string;
-}): { token: string; expiresAt: number } {
-  const expiresAt = Date.now() + SESSION_TTL_MS;
-  const claims = Buffer.from(
-    JSON.stringify({
-      sub: String(account.accountId),
-      name: account.name,
-      email: account.email,
-      level: account.levelName,
-      exp: expiresAt,
-    }),
-    "utf8"
-  ).toString("base64url");
-  const sig = crypto.createHmac("sha256", hmacKey()).update(claims).digest("base64url");
-  return { token: `${claims}.${sig}`, expiresAt };
+export function createSessionToken(
+  account: {
+    accountId: number;
+    name: string;
+    email: string;
+    levelName: string;
+  },
+  options?: {
+    ttlMs?: number;
+    kind?: "web" | "tablet";
+  }
+): { token: string; expiresAt: number } {
+  const ttl =
+    typeof options?.ttlMs === "number" && Number.isFinite(options.ttlMs) && options.ttlMs > 0
+      ? options.ttlMs
+      : SESSION_TTL_MS;
+  const expiresAt = Date.now() + ttl;
+  const payload: {
+    sub: string;
+    name: string;
+    email: string;
+    level: string;
+    exp: number;
+    kind?: "web" | "tablet";
+  } = {
+    sub: String(account.accountId),
+    name: account.name,
+    email: account.email,
+    level: account.levelName,
+    exp: expiresAt,
+  };
+  if (options?.kind === "web" || options?.kind === "tablet") {
+    payload.kind = options.kind;
+  }
+  const claims = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const hmac = crypto.createHmac("sha256", hmacKey()).update(claims).digest("base64url");
+  return { token: `${claims}.${hmac}`, expiresAt };
 }
 
 /**
@@ -88,6 +113,7 @@ export interface SessionClaims {
   email: string;
   level: string;
   exp: number;
+  kind?: "web" | "tablet";
 }
 
 export function verifySessionToken(token: string | null | undefined): SessionClaims | null {
@@ -104,10 +130,45 @@ export function verifySessionToken(token: string | null | undefined): SessionCla
     const parsed = JSON.parse(Buffer.from(claims, "base64url").toString("utf8")) as Partial<SessionClaims>;
     if (typeof parsed.exp !== "number" || parsed.exp <= Date.now()) return null;
     if (typeof parsed.sub !== "string" || parsed.sub === "") return null;
-    return parsed as SessionClaims;
+    const result: SessionClaims = {
+      sub: parsed.sub,
+      name: String(parsed.name ?? ""),
+      email: String(parsed.email ?? ""),
+      level: String(parsed.level ?? ""),
+      exp: parsed.exp,
+    };
+    if (parsed.kind === "web" || parsed.kind === "tablet") {
+      result.kind = parsed.kind;
+    }
+    return result;
   } catch {
     return null;
   }
+}
+
+/** Extract `Authorization: Bearer <token>` from a request, or null when absent/malformed. */
+export function extractBearerToken(request: Request): string | null {
+  const header = request.headers.get("authorization");
+  if (!header) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  const token = match?.[1]?.trim() ?? "";
+  return token.length > 0 ? token : null;
+}
+
+/** Clamp an offline-queued client punch timestamp safely to [now - 30d, now + 5m]. */
+export function clampOfflinePunchTimestamp(rawTimestamp: unknown, now: number = Date.now()): number {
+  const num =
+    typeof rawTimestamp === "number"
+      ? rawTimestamp
+      : typeof rawTimestamp === "string" && rawTimestamp.trim() !== ""
+        ? Number(rawTimestamp)
+        : NaN;
+  if (!Number.isFinite(num)) return now;
+  const whole = Math.trunc(num);
+  if (whole < now - MAX_OFFLINE_AGE_MS || whole > now + MAX_FUTURE_SKEW_MS) {
+    return now;
+  }
+  return whole;
 }
 
 /* ------------------------------------------------------------------ */

@@ -16,11 +16,10 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/AuthProvider";
+import { BrandMark } from "./BrandMark";
 import {
   IconCheck,
   IconClock,
-  IconScan,
-  IconUsers,
 } from "./icons";
 
 interface ClockResponse {
@@ -278,7 +277,7 @@ export default function TabletStation() {
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
         <div className="flex items-center gap-3.5">
           <span className="grid h-12 w-12 place-items-center rounded-xl border border-neon/40 bg-neon/10 text-neon shadow-[0_0_16px_rgba(0,230,118,0.25)]">
-            <IconScan className="h-6 w-6" />
+            <BrandMark className="h-7 w-7" />
           </span>
           <div>
             <div className="flex flex-wrap items-center gap-2">
@@ -367,7 +366,7 @@ export default function TabletStation() {
           <div className="w-full max-w-lg animate-in fade-in duration-150">
             <div className="text-center">
               <span className="mx-auto mb-3 grid h-14 w-14 place-items-center rounded-2xl border border-neon/40 bg-neon/10 text-neon shadow-[0_0_16px_rgba(0,230,118,0.2)]">
-                <IconUsers className="h-7 w-7" />
+                <BrandMark className="h-8 w-8" />
               </span>
               <h2 className="text-2xl font-bold tracking-tight text-ink sm:text-3xl">
                 Employee Attendance

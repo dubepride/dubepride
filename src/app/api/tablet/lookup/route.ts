@@ -9,19 +9,14 @@
  */
 
 import { type NextRequest, NextResponse } from "next/server";
-import { currentAccount, requirePermission, unauthorizedResponse, forbiddenResponse } from "@/lib/auth";
+import { requireTabletAccount } from "@/lib/auth";
 import { employeeDayStatus, getDb, hasPersonalMobilePin, inferDirection, queryOne, resolveEmployee } from "@/lib/db";
 import type { ShiftRow } from "@/lib/types";
 
 export async function GET(request: NextRequest): Promise<Response> {
-  const guard = await requirePermission("can_view_tablet_station");
-  if (guard) return guard;
-
-  const account = await currentAccount();
-  if (!account) return unauthorizedResponse();
-  if (account.permissions.can_view_tablet_station !== true && !account.permissions.can_view_dashboard) {
-    return forbiddenResponse();
-  }
+  const auth = await requireTabletAccount(request);
+  if ("response" in auth) return auth.response;
+  const { account } = auth;
 
   const { searchParams } = new URL(request.url);
   const ref = searchParams.get("ref")?.trim() || "";

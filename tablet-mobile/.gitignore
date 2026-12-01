@@ -1,0 +1,26 @@
+# Expo / React Native
+node_modules/
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Generated native projects (continuous native generation — never edit by hand;
+# run `npx expo prebuild` to regenerate).
+android/
+ios/
+
+# Local build output
+*.tsbuildinfo
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+*.log
+
+# Local env
+.env
+.env.local
+.env.*.local
