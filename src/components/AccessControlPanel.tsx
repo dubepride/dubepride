@@ -43,7 +43,7 @@ import type {
   SystemAccountDto,
   SystemAccountsResponse,
 } from "@/lib/types";
-import { IconCheck, IconChevronDown, IconEdit, IconPlus } from "./icons";
+import { IconCheck, IconChevronDown, IconEdit, IconMap, IconPlus } from "./icons";
 import {
   ClockingMethodBadge,
   ClockingMethodFields,
@@ -52,6 +52,7 @@ import {
   formatCoordinate,
   type ClockingFieldsValue,
 } from "./ClockingMethodFields";
+import PentagonGeofenceDemo, { usePentagonDrafts } from "./PentagonGeofenceDemo";
 
 const INPUT =
   "w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-sm text-ink outline-none transition placeholder:text-muted/60 focus:border-neon/50 focus:bg-white/[0.06]";
@@ -125,6 +126,20 @@ export function BranchesTab() {
   const [newName, setNewName] = useState("");
   const [newClocking, setNewClocking] = useState<ClockingFieldsValue>(() => emptyClockingFields());
   const [adding, setAdding] = useState(false);
+  const [demoOpen, setDemoOpen] = useState(false);
+  const [demoBranchId, setDemoBranchId] = useState<number | null>(null);
+  const demoRef = useRef<HTMLDivElement | null>(null);
+  const pentagonDrafts = usePentagonDrafts();
+
+  function openPentagonLab(branchId?: number) {
+    if (branchId !== undefined) setDemoBranchId(branchId);
+    setDemoOpen(true);
+    requestAnimationFrame(() => {
+      demoRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
+
+  const draftCount = branches.filter((b) => Boolean(pentagonDrafts[String(b.id)]?.vertices.length)).length;
 
   const load = useCallback(async () => {
     try {
@@ -174,6 +189,51 @@ export function BranchesTab() {
       title="Branches"
       subtitle="The global site list — Employees & Terminals select branches from here. Each site can opt into hands-free geofenced mobile clocking."
     >
+      {/* Pentagon corner-pin demo launcher (sandbox — zero live impact) */}
+      <div
+        ref={demoRef}
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/25 bg-warn/[0.05] px-4 py-3"
+      >
+        <div className="space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="chip chip--warn">Demo Preview</span>
+            <p className="text-xs font-semibold text-ink">
+              Pentagon Geofence Lab (Corner-Pin Boundary Builder)
+            </p>
+            {draftCount > 0 ? (
+              <span className="font-mono text-[10px] text-neon">
+                · {draftCount} draft{draftCount === 1 ? "" : "s"} saved locally
+              </span>
+            ) : null}
+          </div>
+          <p className="text-[11px] text-muted">
+            Test marking 4–8 exact branch corners (5-corner pentagon default) instead of circular radii.
+            Does not alter live mobile clocking.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => (demoOpen ? setDemoOpen(false) : openPentagonLab())}
+          className={`inline-flex flex-none items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[10px] font-bold tracking-[0.14em] uppercase transition ${
+            demoOpen
+              ? "border-white/15 bg-white/[0.06] text-ink hover:border-white/30"
+              : "border-warn/50 bg-warn/15 text-warn hover:bg-warn/25"
+          }`}
+        >
+          <IconMap className="h-3.5 w-3.5" />
+          {demoOpen ? "Hide Pentagon Lab" : "Open Pentagon Lab (Demo)"}
+        </button>
+      </div>
+
+      {demoOpen ? (
+        <PentagonGeofenceDemo
+          branches={branches}
+          selectedBranchId={demoBranchId}
+          onSelectBranchId={setDemoBranchId}
+          onClose={() => setDemoOpen(false)}
+        />
+      ) : null}
+
       {/* Add branch ------------------------------------------------- */}
       <form
         onSubmit={(e: FormEvent) => {
@@ -221,7 +281,14 @@ export function BranchesTab() {
       ) : (
         <ul className="divide-y divide-white/[0.05] overflow-hidden rounded-xl border border-white/[0.08]">
           {branches.map((b) => (
-            <BranchRow key={b.id} branch={b} onChanged={load} />
+            <BranchRow
+              key={b.id}
+              branch={b}
+              draftCornerCount={pentagonDrafts[String(b.id)]?.vertices.length ?? 0}
+              isDemoTarget={demoOpen && demoBranchId === b.id}
+              onOpenPentagonDemo={() => openPentagonLab(b.id)}
+              onChanged={load}
+            />
           ))}
         </ul>
       )}
@@ -230,7 +297,19 @@ export function BranchesTab() {
 }
 
 /** One branch row: identity + headcounts + inline rename / clocking / delete. */
-function BranchRow({ branch, onChanged }: { branch: BranchDto; onChanged: () => void }) {
+function BranchRow({
+  branch,
+  draftCornerCount = 0,
+  isDemoTarget = false,
+  onOpenPentagonDemo,
+  onChanged,
+}: {
+  branch: BranchDto;
+  draftCornerCount?: number;
+  isDemoTarget?: boolean;
+  onOpenPentagonDemo?: () => void;
+  onChanged: () => void;
+}) {
   const [renaming, setRenaming] = useState(false);
   const [value, setValue] = useState(branch.name);
   const [busy, setBusy] = useState(false);
@@ -343,6 +422,11 @@ function BranchRow({ branch, onChanged }: { branch: BranchDto; onChanged: () => 
               method={branch.clockingMethod}
               radiusMeters={branch.geofenceRadiusMeters}
             />
+            {draftCornerCount > 0 ? (
+              <span className="chip chip--warn">
+                {draftCornerCount}-corner demo
+              </span>
+            ) : null}
           </div>
           <p className="mt-0.5 text-[11px] text-muted">
             {branch.employeeCount} employee{branch.employeeCount === 1 ? "" : "s"} ·{" "}
@@ -385,6 +469,19 @@ function BranchRow({ branch, onChanged }: { branch: BranchDto; onChanged: () => 
           >
             Clocking
           </button>
+          {onOpenPentagonDemo ? (
+            <button
+              type="button"
+              className={`rounded-lg border px-2.5 py-1 text-[10px] font-bold tracking-[0.14em] uppercase transition ${
+                isDemoTarget
+                  ? "border-warn/50 bg-warn/15 text-warn"
+                  : "border-white/10 bg-white/[0.04] text-muted hover:border-warn/40 hover:text-warn"
+              }`}
+              onClick={onOpenPentagonDemo}
+            >
+              Try Pentagon
+            </button>
+          ) : null}
           <ConfirmDelete label="remove" onConfirm={() => void remove()} busy={busy} />
         </div>
       </div>

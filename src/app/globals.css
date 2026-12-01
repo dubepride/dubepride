@@ -1479,6 +1479,30 @@ select optgroup {
     0 0 0 4px rgba(0, 230, 118, 0.22),
     0 0 16px rgba(0, 230, 118, 0.7);
 }
+.bb-pin--warn {
+  background: #ffc400;
+  box-shadow: 0 0 12px rgba(255, 196, 0, 0.55);
+}
+.bb-pin--badged {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  color: #051b0e;
+  letter-spacing: 0;
+}
+.bb-pin--badged.bb-pin--danger {
+  color: #ffffff;
+}
+.bb-pin--badged.bb-pin--muted,
+.bb-pin--badged.bb-pin--warn {
+  color: #0a0a0a;
+}
 .bb-pin--selected {
   outline: 2px solid #00e676;
   outline-offset: 3px;
@@ -1491,6 +1515,9 @@ select optgroup {
 }
 .bb-pin--selected.bb-pin--muted {
   outline-color: #ffffff;
+}
+.bb-pin--selected.bb-pin--warn {
+  outline-color: #ffc400;
 }
 
 /* Pin tooltip — employee number first, then name/place/freshness. */
