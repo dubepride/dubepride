@@ -66,6 +66,7 @@ const REAL_FENCES = {
   Thobelani: [-20.9431, 29.0057],
   'Gweru MMS': [-19.4468, 29.8142],
   'Gweru EazyTools': [-19.4484, 29.8103],
+  'Mineasy Head Office': [-20.185389, 28.55356],
 };
 
 const FENCES = { ...DEMO_FENCES, ...REAL_FENCES };

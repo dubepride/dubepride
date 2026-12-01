@@ -206,6 +206,7 @@ async function bootstrap(client: Client): Promise<void> {
     await seedTerminals(client);
   }
   await seedBranches(client);
+  await ensureMineasyHeadOfficeBranch(client);
   await seedAccessLevels(client);
   await ensureAdminPermissions(client);
   await ensureLiveMapPermission(client);
@@ -879,6 +880,7 @@ const SEED_REAL_BRANCHES: Record<
   Thobelani: { lat: -20.9431, lng: 29.0057, radius: 150 },
   "Gweru MMS": { lat: -19.4468, lng: 29.8142, radius: 150 },
   "Gweru EazyTools": { lat: -19.4484, lng: 29.8103, radius: 150 },
+  "Mineasy Head Office": { lat: -20.185389, lng: 28.55356, radius: 150 },
 };
 
 /** Deterministic password digest for demo accounts (sha256, static salt). */
@@ -916,6 +918,67 @@ async function seedBranches(db: Client): Promise<void> {
   if (statements.length > 0) {
     await batch(db, statements);
   }
+}
+
+const MINEASY_HEAD_OFFICE_BRANCH_MARKER = "branch_mineasy_head_office_v1";
+
+/**
+ * Ensure the "Mineasy Head Office" branch exists once per database without
+ * recreating it later if an admin deliberately renames or removes it.
+ */
+async function ensureMineasyHeadOfficeBranch(db: Client): Promise<void> {
+  const done = await queryOne<{ v: string }>(
+    db,
+    "SELECT Value AS v FROM App_Meta WHERE Key = ?",
+    MINEASY_HEAD_OFFICE_BRANCH_MARKER
+  );
+  if (done) return;
+
+  const existing = await queryOne<{
+    id: number;
+    lat: number | null;
+    lng: number | null;
+  }>(
+    db,
+    "SELECT Branch_ID AS id, Latitude AS lat, Longitude AS lng FROM Branches WHERE LOWER(TRIM(Branch_Name)) = ?",
+    "mineasy head office"
+  );
+
+  if (!existing) {
+    await run(
+      db,
+      `INSERT INTO Branches
+         (Branch_Name, Created_At, Clocking_Method, Latitude, Longitude, Geofence_Radius_Meters)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      "Mineasy Head Office",
+      Date.now(),
+      "Both",
+      -20.185389,
+      28.55356,
+      150
+    );
+  } else if (existing.lat === null && existing.lng === null) {
+    await run(
+      db,
+      `UPDATE Branches
+          SET Clocking_Method = 'Both',
+              Latitude = ?,
+              Longitude = ?,
+              Geofence_Radius_Meters = COALESCE(Geofence_Radius_Meters, ?)
+        WHERE Branch_ID = ?`,
+      -20.185389,
+      28.55356,
+      150,
+      existing.id
+    );
+  }
+
+  await run(
+    db,
+    "INSERT OR REPLACE INTO App_Meta (Key, Value) VALUES (?, ?)",
+    MINEASY_HEAD_OFFICE_BRANCH_MARKER,
+    String(Date.now())
+  );
 }
 
 /** Start every level from "nothing allowed" and switch on its key set. */
