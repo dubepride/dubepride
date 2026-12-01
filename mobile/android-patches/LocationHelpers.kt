@@ -18,6 +18,7 @@ import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.Granularity
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
 import expo.modules.interfaces.permissions.Permissions
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.CodedException
@@ -43,12 +44,21 @@ class LocationHelpers {
     @Volatile
     var sGooglePlayServicesBroken: Boolean = false
 
+    @Volatile
+    private var sGmsBrokenCheckedAt: Long = 0L
+
     /**
      * Checks whether Google Play Services is available and working on the device.
+     * Transient failures are re-checked after 60s so temporary GMS restarts on
+     * GMS devices (such as Samsung Galaxy A14) never lock out FusedLocation forever.
      */
     fun isGooglePlayServicesAvailable(context: Context?): Boolean {
-      if (sGooglePlayServicesBroken) return false
       if (context == null) return false
+      if (sGooglePlayServicesBroken) {
+        val elapsed = System.currentTimeMillis() - sGmsBrokenCheckedAt
+        if (elapsed in 0L..60_000L) return false
+        sGooglePlayServicesBroken = false
+      }
       return try {
         val availability = GoogleApiAvailability.getInstance()
         val resultCode = availability.isGooglePlayServicesAvailable(context)
@@ -59,22 +69,61 @@ class LocationHelpers {
     }
 
     /**
+     * Records GMS as unavailable only when Play Services reports a permanent
+     * service-missing / invalid / disabled failure rather than a transient error.
+     */
+    fun maybeMarkGmsUnavailable(context: Context?, error: Throwable?) {
+      val code = (error as? ApiException)?.statusCode
+      val permanentCode = code == ConnectionResult.SERVICE_MISSING ||
+        code == ConnectionResult.SERVICE_INVALID ||
+        code == ConnectionResult.SERVICE_DISABLED
+      if (permanentCode) {
+        sGmsBrokenCheckedAt = System.currentTimeMillis()
+        sGooglePlayServicesBroken = true
+        return
+      }
+      if (code == 17 && context != null) {
+        try {
+          val ok = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
+          if (!ok) {
+            sGmsBrokenCheckedAt = System.currentTimeMillis()
+            sGooglePlayServicesBroken = true
+          }
+        } catch (_: Throwable) {}
+      }
+    }
+
+    /**
      * Determines whether one Location reading is better than the current Location fix.
-     * Prevents low-accuracy cell tower fixes from overriding high-precision GPS fixes,
-     * while allowing live updates across all providers (gps, network, passive, fused).
+     * Prevents low-accuracy cell tower fixes (>100m) from overriding precise GPS fixes (<=35m),
+     * while accepting sharp GPS accuracy upgrades even with slight provider clock skew.
      */
     fun isBetterLocation(location: Location, currentBestLocation: Location?): Boolean {
       if (currentBestLocation == null) return true
 
       val timeDelta = location.time - currentBestLocation.time
-      val isSignificantlyNewer = timeDelta > 8_000
-      val isSignificantlyOlder = timeDelta < -15_000
-      val isNewer = timeDelta >= 0
+      val newAcc = if (location.hasAccuracy() && location.accuracy > 0f) location.accuracy else 999f
+      val curAcc = if (currentBestLocation.hasAccuracy() && currentBestLocation.accuracy > 0f) currentBestLocation.accuracy else 999f
+
+      // Never allow a coarse cellular fix (>100m) to replace a recent precise GPS lock (<=35m)
+      // unless 45 seconds have elapsed with no sharp fix at all.
+      if (curAcc <= 35f && newAcc > 100f && timeDelta < 45_000L) {
+        return false
+      }
+
+      // Accept a major precision upgrade even if provider clocks skew by a few seconds.
+      if (newAcc <= 35f && curAcc > newAcc * 1.8f && timeDelta > -10_000L) {
+        return true
+      }
+
+      val isSignificantlyNewer = timeDelta > 20_000L
+      val isSignificantlyOlder = timeDelta < -15_000L
+      val isNewer = timeDelta >= 0L
 
       if (isSignificantlyNewer) return true
       if (isSignificantlyOlder) return false
 
-      val accuracyDelta = (location.accuracy - currentBestLocation.accuracy).toInt()
+      val accuracyDelta = (newAcc - curAcc).toInt()
       val isMoreAccurate = accuracyDelta <= 0
       val isNotMuchWorse = accuracyDelta <= 35
 
@@ -105,11 +154,38 @@ class LocationHelpers {
       return best
     }
 
+    private fun resolveActiveProviders(locationManager: LocationManager): List<String> {
+      val all = try { locationManager.allProviders } catch (_: Throwable) { emptyList<String>() }
+      val ordered = (listOf(LocationManager.GPS_PROVIDER, "fused", LocationManager.NETWORK_PROVIDER) + all)
+        .filter { it != LocationManager.PASSIVE_PROVIDER }
+        .distinct()
+      val active = ordered.filter { p ->
+        try {
+          locationManager.isProviderEnabled(p)
+        } catch (_: Throwable) {
+          false
+        }
+      }
+      return active.ifEmpty { listOf(LocationManager.PASSIVE_PROVIDER) }
+    }
+
+    private fun isAcceptableImmediateFix(location: Location, targetAccuracyM: Float): Boolean {
+      val ageMs = System.currentTimeMillis() - location.time
+      if (ageMs < -5_000L || ageMs > 30_000L) return false
+      return location.hasAccuracy() && location.accuracy > 0f && location.accuracy <= targetAccuracyM
+    }
+
     /**
-     * Obtains a single location fix using Android's native LocationManager.
-     * Works on all devices with or without Google Play Services (Huawei, Honor, Redmi, Itel, Samsung, Oppo, ZTE, Volion).
+     * Unified single-fix resolver shared by GMS+Native race and non-GMS fallback.
+     * Prevents coarse PASSIVE / cell-tower fixes from cancelling an active High Accuracy
+     * GPS/Fused fix, while keeping fallback fast on indoor handsets (e.g. Samsung A14).
      */
-    fun requestSingleLocationFromLocationManager(context: Context?, promise: Promise) {
+    private fun acquireSingleLocation(
+      context: Context?,
+      locationProvider: FusedLocationProviderClient?,
+      locationRequest: CurrentLocationRequest?,
+      promise: Promise
+    ) {
       if (context == null) {
         promise.reject(CurrentLocationIsUnavailableException())
         return
@@ -120,28 +196,97 @@ class LocationHelpers {
         return
       }
 
+      val priority = locationRequest?.priority ?: Priority.PRIORITY_HIGH_ACCURACY
+      val targetAccuracyM = when (priority) {
+        Priority.PRIORITY_HIGH_ACCURACY -> 35f
+        Priority.PRIORITY_BALANCED_POWER_ACCURACY -> 120f
+        else -> 500f
+      }
+      val graceWindowMs = when (priority) {
+        Priority.PRIORITY_HIGH_ACCURACY -> 4_000L
+        Priority.PRIORITY_BALANCED_POWER_ACCURACY -> 2_000L
+        else -> 1_000L
+      }
+      val totalTimeoutMs = when (priority) {
+        Priority.PRIORITY_HIGH_ACCURACY -> 12_000L
+        Priority.PRIORITY_BALANCED_POWER_ACCURACY -> 10_000L
+        else -> 8_000L
+      }
+
       val bestLastKnown = getLastKnownLocationFromLocationManager(context)
-      // Only resolve immediately without querying live hardware if the cached fix is ultra-fresh (< 5s and <= 30m)
-      if (bestLastKnown != null && bestLastKnown.accuracy <= 30f && (System.currentTimeMillis() - bestLastKnown.time) in 0L..5_000L) {
+      if (bestLastKnown != null &&
+        bestLastKnown.hasAccuracy() &&
+        bestLastKnown.accuracy <= minOf(30f, targetAccuracyM) &&
+        (System.currentTimeMillis() - bestLastKnown.time) in 0L..5_000L
+      ) {
         promise.resolve(LocationResponse(bestLastKnown))
         return
       }
 
       val isLocEnabled = isAnyProviderAvailable(context)
-      val allProviders = try { locationManager.allProviders } catch (_: Throwable) { emptyList<String>() }
-      val providersToTry = (allProviders + listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, "fused")).distinct()
-
+      val providersToTry = resolveActiveProviders(locationManager)
       val mainHandler = Handler(Looper.getMainLooper())
       val hasResolved = AtomicBoolean(false)
+      val cancellationSource = CancellationTokenSource()
+      val stateLock = Any()
+      var bestFix: Location? = null
+      var graceScheduled = false
 
-      val listener = object : LocationListener {
-        override fun onLocationChanged(location: Location) {
-          if (hasResolved.compareAndSet(false, true)) {
-            try {
-              locationManager.removeUpdates(this)
-            } catch (_: Throwable) {}
-            promise.resolve(LocationResponse(location))
+      lateinit var nativeListener: LocationListener
+      val graceRunnableRef = arrayOfNulls<Runnable>(1)
+      val timeoutRunnableRef = arrayOfNulls<Runnable>(1)
+
+      fun finishWithLocation(location: Location) {
+        if (hasResolved.compareAndSet(false, true)) {
+          graceRunnableRef[0]?.let { mainHandler.removeCallbacks(it) }
+          timeoutRunnableRef[0]?.let { mainHandler.removeCallbacks(it) }
+          try {
+            locationManager.removeUpdates(nativeListener)
+          } catch (_: Throwable) {}
+          try {
+            cancellationSource.cancel()
+          } catch (_: Throwable) {}
+          promise.resolve(LocationResponse(location))
+        }
+      }
+
+      val graceRunnable = Runnable {
+        val candidate = synchronized(stateLock) { bestFix }
+        if (candidate != null) {
+          finishWithLocation(candidate)
+        }
+      }
+      graceRunnableRef[0] = graceRunnable
+
+      fun considerLocation(location: Location) {
+        if (hasResolved.get()) return
+        if (isAcceptableImmediateFix(location, targetAccuracyM)) {
+          finishWithLocation(location)
+          return
+        }
+        val shouldScheduleGrace = synchronized(stateLock) {
+          if (isBetterLocation(location, bestFix)) {
+            bestFix = location
           }
+          val cur = bestFix
+          val goodEnoughForGrace = cur != null &&
+            (System.currentTimeMillis() - cur.time) < 60_000L &&
+            (!cur.hasAccuracy() || cur.accuracy <= 150f || priority != Priority.PRIORITY_HIGH_ACCURACY)
+          if (!graceScheduled && goodEnoughForGrace) {
+            graceScheduled = true
+            true
+          } else {
+            false
+          }
+        }
+        if (shouldScheduleGrace) {
+          mainHandler.postDelayed(graceRunnable, graceWindowMs)
+        }
+      }
+
+      nativeListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+          considerLocation(location)
         }
 
         override fun onProviderDisabled(p: String) {}
@@ -152,11 +297,28 @@ class LocationHelpers {
 
       val timeoutRunnable = Runnable {
         if (hasResolved.compareAndSet(false, true)) {
+          graceRunnableRef[0]?.let { mainHandler.removeCallbacks(it) }
           try {
-            locationManager.removeUpdates(listener)
+            locationManager.removeUpdates(nativeListener)
           } catch (_: Throwable) {}
-          val fallback = getLastKnownLocationFromLocationManager(context) ?: bestLastKnown
-          if (fallback != null && (System.currentTimeMillis() - fallback.time) < 600_000L) {
+          try {
+            cancellationSource.cancel()
+          } catch (_: Throwable) {}
+
+          val receivedBest = synchronized(stateLock) { bestFix }
+          val fallback = when {
+            receivedBest != null -> receivedBest
+            bestLastKnown != null && (System.currentTimeMillis() - bestLastKnown.time) < 300_000L -> {
+              if (priority != Priority.PRIORITY_HIGH_ACCURACY || !bestLastKnown.hasAccuracy() || bestLastKnown.accuracy <= 150f) {
+                bestLastKnown
+              } else {
+                null
+              }
+            }
+            else -> null
+          }
+
+          if (fallback != null) {
             promise.resolve(LocationResponse(fallback))
           } else if (!isLocEnabled) {
             promise.reject(LocationSettingsUnsatisfiedException())
@@ -165,21 +327,42 @@ class LocationHelpers {
           }
         }
       }
-      mainHandler.postDelayed(timeoutRunnable, 8_000L)
+      timeoutRunnableRef[0] = timeoutRunnable
+      mainHandler.postDelayed(timeoutRunnable, totalTimeoutMs)
 
       var registered = false
       for (p in providersToTry) {
         try {
           if (locationManager.isProviderEnabled(p) || p == LocationManager.PASSIVE_PROVIDER) {
-            locationManager.requestLocationUpdates(p, 0L, 0f, listener, Looper.getMainLooper())
+            locationManager.requestLocationUpdates(p, 0L, 0f, nativeListener, Looper.getMainLooper())
             registered = true
           }
         } catch (_: Throwable) {}
       }
 
-      if (!registered) {
-        mainHandler.removeCallbacks(timeoutRunnable)
-        if (bestLastKnown != null && (System.currentTimeMillis() - bestLastKnown.time) < 600_000L) {
+      var gmsDispatched = false
+      if (locationProvider != null && locationRequest != null && isGooglePlayServicesAvailable(context)) {
+        try {
+          gmsDispatched = true
+          locationProvider.getCurrentLocation(locationRequest, cancellationSource.token)
+            .addOnSuccessListener { location: Location? ->
+              if (location != null) {
+                considerLocation(location)
+              }
+            }
+            .addOnFailureListener { err ->
+              maybeMarkGmsUnavailable(context, err)
+            }
+        } catch (err: Throwable) {
+          gmsDispatched = false
+          maybeMarkGmsUnavailable(context, err)
+        }
+      }
+
+      if (!registered && !gmsDispatched) {
+        graceRunnableRef[0]?.let { mainHandler.removeCallbacks(it) }
+        timeoutRunnableRef[0]?.let { mainHandler.removeCallbacks(it) }
+        if (bestLastKnown != null && (System.currentTimeMillis() - bestLastKnown.time) < 300_000L) {
           promise.resolve(LocationResponse(bestLastKnown))
         } else if (!isLocEnabled) {
           promise.reject(LocationSettingsUnsatisfiedException())
@@ -187,6 +370,14 @@ class LocationHelpers {
           promise.reject(CurrentLocationIsUnavailableException())
         }
       }
+    }
+
+    /**
+     * Obtains a single location fix using Android's native LocationManager.
+     * Works on all devices without Google Play Services (Huawei, Honor, etc.).
+     */
+    fun requestSingleLocationFromLocationManager(context: Context?, promise: Promise) {
+      acquireSingleLocation(context, null, null, promise)
     }
 
     /**
@@ -227,106 +418,29 @@ class LocationHelpers {
 
     internal fun prepareCurrentLocationRequest(options: LocationOptions): CurrentLocationRequest {
       val locationParams = mapOptionsToLocationParams(options)
+      val maxAge = if (options.accuracy == LocationModule.ACCURACY_BEST_FOR_NAVIGATION) {
+        locationParams.interval
+      } else {
+        maxOf(locationParams.interval, 10_000L)
+      }
 
       return CurrentLocationRequest.Builder().apply {
         setGranularity(Granularity.GRANULARITY_PERMISSION_LEVEL)
         setPriority(mapAccuracyToPriority(options.accuracy))
-        setMaxUpdateAgeMillis(locationParams.interval)
+        setMaxUpdateAgeMillis(maxAge)
       }.build()
     }
 
     /**
      * Races Google Play Services FusedLocationProviderClient AND Android's native LocationManager
-     * simultaneously so offline devices, slow-TTFF chipsets, and non-GMS Huawei/Honor phones
-     * all resolve as fast as physically possible without hanging.
+     * simultaneously with accuracy-aware selection so coarse cell fixes do not cancel fine GPS.
      */
     fun requestSingleLocation(context: Context?, locationProvider: FusedLocationProviderClient, locationRequest: CurrentLocationRequest, promise: Promise) {
       if (context == null || !isGooglePlayServicesAvailable(context)) {
-        requestSingleLocationFromLocationManager(context, promise)
+        acquireSingleLocation(context, null, locationRequest, promise)
         return
       }
-
-      val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-      if (locationManager == null) {
-        requestSingleLocationFromLocationManager(context, promise)
-        return
-      }
-
-      val bestLastKnown = getLastKnownLocationFromLocationManager(context)
-      if (bestLastKnown != null && bestLastKnown.accuracy <= 30f && (System.currentTimeMillis() - bestLastKnown.time) in 0L..5_000L) {
-        promise.resolve(LocationResponse(bestLastKnown))
-        return
-      }
-
-      val mainHandler = Handler(Looper.getMainLooper())
-      val hasResolved = AtomicBoolean(false)
-
-      val nativeListener = object : LocationListener {
-        override fun onLocationChanged(location: Location) {
-          if (hasResolved.compareAndSet(false, true)) {
-            try {
-              locationManager.removeUpdates(this)
-            } catch (_: Throwable) {}
-            promise.resolve(LocationResponse(location))
-          }
-        }
-
-        override fun onProviderDisabled(p: String) {}
-        override fun onProviderEnabled(p: String) {}
-        @Deprecated("Deprecated in Java")
-        override fun onStatusChanged(p: String?, status: Int, extras: Bundle?) {}
-      }
-
-      val cleanupNative = {
-        try {
-          locationManager.removeUpdates(nativeListener)
-        } catch (_: Throwable) {}
-      }
-
-      val isLocEnabled = isAnyProviderAvailable(context)
-      val allProviders = try { locationManager.allProviders } catch (_: Throwable) { emptyList<String>() }
-      val providersToTry = (allProviders + listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, "fused")).distinct()
-
-      for (p in providersToTry) {
-        try {
-          if (locationManager.isProviderEnabled(p) || p == LocationManager.PASSIVE_PROVIDER) {
-            locationManager.requestLocationUpdates(p, 0L, 0f, nativeListener, Looper.getMainLooper())
-          }
-        } catch (_: Throwable) {}
-      }
-
-      val timeoutRunnable = Runnable {
-        if (hasResolved.compareAndSet(false, true)) {
-          cleanupNative()
-          val fallback = getLastKnownLocationFromLocationManager(context) ?: bestLastKnown
-          if (fallback != null && (System.currentTimeMillis() - fallback.time) < 600_000L) {
-            promise.resolve(LocationResponse(fallback))
-          } else if (!isLocEnabled) {
-            promise.reject(LocationSettingsUnsatisfiedException())
-          } else {
-            promise.reject(CurrentLocationIsUnavailableException())
-          }
-        }
-      }
-      mainHandler.postDelayed(timeoutRunnable, 8_000L)
-
-      try {
-        locationProvider.getCurrentLocation(locationRequest, null)
-          .addOnSuccessListener { location: Location? ->
-            if (location != null && hasResolved.compareAndSet(false, true)) {
-              mainHandler.removeCallbacks(timeoutRunnable)
-              cleanupNative()
-              promise.resolve(LocationResponse(location))
-            }
-          }
-          .addOnFailureListener { err ->
-            if (err is ApiException && (err.statusCode == 17 || err.statusCode == ConnectionResult.SERVICE_INVALID || err.statusCode == ConnectionResult.SERVICE_MISSING)) {
-              sGooglePlayServicesBroken = true
-            }
-          }
-      } catch (_: Throwable) {
-        sGooglePlayServicesBroken = true
-      }
+      acquireSingleLocation(context, locationProvider, locationRequest, promise)
     }
 
     fun requestSingleLocation(locationProvider: FusedLocationProviderClient, locationRequest: CurrentLocationRequest, promise: Promise) {

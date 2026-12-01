@@ -20,6 +20,7 @@ class LocationTaskService : Service() {
   private var mChannelId: String = DEFAULT_CHANNEL_ID
   private var mKillService = false
   private var mParentContext: Context? = null
+  private var mLastServiceOptions: Bundle? = null
   private val mServiceId = sServiceId++
   private val mBinder: IBinder = ServiceBinder()
 
@@ -35,11 +36,19 @@ class LocationTaskService : Service() {
   @TargetApi(26)
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     val extras = intent?.extras
+    var serviceOptions = mLastServiceOptions
     if (extras != null) {
       val appId = extras.getString("appId") ?: "biobridge"
       val taskName = extras.getString("taskName") ?: "location"
       mChannelId = "$appId:$taskName"
       mKillService = extras.getBoolean("killService", false)
+      extras.getBundle("serviceOptions")?.let {
+        serviceOptions = it
+        mLastServiceOptions = it
+      }
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      startForeground(serviceOptions ?: Bundle())
     }
     return START_REDELIVER_INTENT
   }
@@ -67,30 +76,40 @@ class LocationTaskService : Service() {
   }
 
   fun startForeground(serviceOptions: Bundle) {
+    mLastServiceOptions = serviceOptions
     try {
-      val notification = buildServiceNotification(serviceOptions)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        startForeground(mServiceId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-      } else {
-        startForeground(mServiceId, notification)
+      val notification = buildServiceNotification(serviceOptions, useFallbackSystemIcon = false)
+      promoteForeground(notification)
+    } catch (_: Throwable) {
+      try {
+        val fallbackNotification = buildServiceNotification(serviceOptions, useFallbackSystemIcon = true)
+        promoteForeground(fallbackNotification)
+      } catch (e: Throwable) {
+        android.util.Log.w("expo-location", "Could not start foreground service notification", e)
       }
-    } catch (e: Throwable) {
-      android.util.Log.w("expo-location", "Could not start foreground service notification", e)
+    }
+  }
+
+  private fun promoteForeground(notification: Notification) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      startForeground(mServiceId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+    } else {
+      startForeground(mServiceId, notification)
     }
   }
 
   //region private
   @TargetApi(26)
-  private fun buildServiceNotification(serviceOptions: Bundle): Notification {
+  private fun buildServiceNotification(serviceOptions: Bundle, useFallbackSystemIcon: Boolean): Notification {
     val channelId = if (mChannelId.isBlank()) DEFAULT_CHANNEL_ID else mChannelId
     prepareChannel(channelId)
     val builder = Notification.Builder(this, channelId)
-    val title = serviceOptions.getString("notificationTitle")
-    val body = serviceOptions.getString("notificationBody")
+    val title = serviceOptions.getString("notificationTitle") ?: "BioBridge location sharing is on"
+    val body = serviceOptions.getString("notificationBody") ?: "Sharing your work location while signed in."
     val color = colorStringToInteger(serviceOptions.getString("notificationColor"))
 
-    title?.let { builder.setContentTitle(title) }
-    body?.let { builder.setContentText(body) }
+    builder.setContentTitle(title)
+    builder.setContentText(body)
     color?.let {
       builder.setColorized(true).setColor(color)
     } ?: run {
@@ -100,25 +119,29 @@ class LocationTaskService : Service() {
     val hostContext = mParentContext ?: this
     hostContext.packageManager.getLaunchIntentForPackage(hostContext.packageName)?.let {
       it.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
-      val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-      val contentIntent = PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag)
+      val immutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+      val contentIntent = PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_UPDATE_CURRENT or immutableFlag)
       builder.setContentIntent(contentIntent)
     }
 
-    val iconsResId = try {
-      val packageManager = hostContext.packageManager
-      val ai = packageManager.getApplicationInfo(
-        hostContext.packageName,
-        android.content.pm.PackageManager.GET_META_DATA
-      )
-      if (ai.metaData?.containsKey(META_DATA_FOREGROUND_SERVICE_ICON_KEY) == true) {
-        ai.metaData.getInt(META_DATA_FOREGROUND_SERVICE_ICON_KEY)
-      } else {
+    val iconsResId = if (useFallbackSystemIcon) {
+      android.R.drawable.ic_menu_mylocation
+    } else {
+      try {
+        val packageManager = hostContext.packageManager
+        val ai = packageManager.getApplicationInfo(
+          hostContext.packageName,
+          android.content.pm.PackageManager.GET_META_DATA
+        )
+        if (ai.metaData?.containsKey(META_DATA_FOREGROUND_SERVICE_ICON_KEY) == true) {
+          ai.metaData.getInt(META_DATA_FOREGROUND_SERVICE_ICON_KEY)
+        } else {
+          getDefaultNotificationIcon()
+        }
+      } catch (e: Exception) {
+        android.util.Log.e("expo-location", "Could not fetch default notification icon.", e)
         getDefaultNotificationIcon()
       }
-    } catch (e: Exception) {
-      android.util.Log.e("expo-location", "Could not fetch default notification icon.", e)
-      getDefaultNotificationIcon()
     }
 
     return builder.setCategory(Notification.CATEGORY_SERVICE)

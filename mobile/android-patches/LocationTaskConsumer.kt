@@ -42,11 +42,14 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
   private var mTask: TaskInterface? = null
   private var mPendingIntent: PendingIntent? = null
   private var mService: LocationTaskService? = null
+  private var mServiceConnection: ServiceConnection? = null
   private var mLocationRequest: LocationRequest? = null
   private var mLastReportedLocation: Location? = null
+  private var mBestBackgroundFix: Location? = null
   private var mNativeListener: LocationListener? = null
   private var mDeferredDistance = 0.0
   private val mDeferredLocations: MutableList<Location> = ArrayList()
+  private val mFixLock = Any()
 
   // Apps start in foreground state; lifecycle callbacks update this after initialization
   private var mIsHostPaused = false
@@ -71,6 +74,10 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
     mTask = null
     mPendingIntent = null
     mLocationRequest = null
+    synchronized(mFixLock) {
+      mBestBackgroundFix = null
+    }
+    mLastReportedLocation = null
   }
 
   override fun setOptions(options: Map<String, Any>) {
@@ -84,22 +91,43 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
     maybeStartForegroundService()
   }
 
+  private fun acceptIfBetterBackgroundFixes(locations: List<Location>): List<Location> {
+    if (locations.isEmpty()) return emptyList()
+    return synchronized(mFixLock) {
+      val accepted = ArrayList<Location>(locations.size)
+      for (loc in locations) {
+        if (LocationHelpers.isBetterLocation(loc, mBestBackgroundFix)) {
+          mBestBackgroundFix = loc
+          accepted.add(loc)
+        }
+      }
+      accepted
+    }
+  }
+
   override fun didReceiveBroadcast(intent: Intent) {
     mTask ?: return
     val result = LocationResult.extractResult(intent)
     if (result != null) {
-      handleLocationUpdate(result.locations)
+      val accepted = acceptIfBetterBackgroundFixes(result.locations)
+      if (accepted.isNotEmpty()) {
+        handleLocationUpdate(accepted)
+      }
     } else if (LocationHelpers.isGooglePlayServicesAvailable(context)) {
       try {
         mLocationClient.lastLocation.addOnCompleteListener { task ->
-          task.result?.let { handleLocationUpdate(listOf(it)) }
+          task.result?.let { loc ->
+            val accepted = acceptIfBetterBackgroundFixes(listOf(loc))
+            if (accepted.isNotEmpty()) handleLocationUpdate(accepted)
+          }
         }
       } catch (e: Throwable) {
         Log.e(TAG, "Cannot get last location: " + e.message)
       }
     } else {
-      LocationHelpers.getLastKnownLocationFromLocationManager(context)?.let {
-        handleLocationUpdate(listOf(it))
+      LocationHelpers.getLastKnownLocationFromLocationManager(context)?.let { loc ->
+        val accepted = acceptIfBetterBackgroundFixes(listOf(loc))
+        if (accepted.isNotEmpty()) handleLocationUpdate(accepted)
       }
     }
   }
@@ -174,7 +202,10 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
         }
         val listener = object : LocationListener {
           override fun onLocationChanged(location: Location) {
-            handleLocationUpdate(listOf(location))
+            val accepted = acceptIfBetterBackgroundFixes(listOf(location))
+            if (accepted.isNotEmpty()) {
+              handleLocationUpdate(accepted)
+            }
           }
           override fun onProviderDisabled(p: String) {}
           override fun onProviderEnabled(p: String) {}
@@ -183,15 +214,31 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
         }
         mNativeListener = listener
         val all = try { lm.allProviders } catch (_: Throwable) { emptyList<String>() }
-        val providers = (all + listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, "fused")).distinct()
+        val providers = (listOf(LocationManager.GPS_PROVIDER, "fused", LocationManager.NETWORK_PROVIDER) + all)
+          .filter { it != LocationManager.PASSIVE_PROVIDER }
+          .distinct()
+        var registeredNative = false
         for (p in providers) {
           try {
-            if (lm.isProviderEnabled(p) || p == LocationManager.PASSIVE_PROVIDER) {
-              // minDistance = 0 is deliberate: Huawei (and several OEM skins)
-              // honour minDistance so strictly that a stationary phone would
-              // never get a time-based fix. The interval still throttles updates.
+            if (lm.isProviderEnabled(p)) {
+              // minDistance = 0 is deliberate: Huawei and Samsung power managers
+              // can withhold updates while stationary if minDistance > 0.
               lm.requestLocationUpdates(
                 p,
+                locationRequest.intervalMillis,
+                0f,
+                listener,
+                Looper.getMainLooper()
+              )
+              registeredNative = true
+            }
+          } catch (_: Throwable) {}
+        }
+        if (!registeredNative) {
+          try {
+            if (lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER) || all.contains(LocationManager.PASSIVE_PROVIDER)) {
+              lm.requestLocationUpdates(
+                LocationManager.PASSIVE_PROVIDER,
                 locationRequest.intervalMillis,
                 0f,
                 listener,
@@ -212,8 +259,8 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
       if (intent != null) {
         try {
           mLocationClient.requestLocationUpdates(locationRequest, intent)
-            .addOnFailureListener {
-              LocationHelpers.sGooglePlayServicesBroken = true
+            .addOnFailureListener { err ->
+              LocationHelpers.maybeMarkGmsUnavailable(context, err)
             }
         } catch (e: Throwable) {
           Log.w(TAG, "GMS Location request has been rejected.", e)
@@ -248,11 +295,6 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
       return
     }
-    // Do not refuse to start just because the host activity is paused/absent.
-    // Huawei frequently recreates the task headlessly (boot, app launch,
-    // connectivity change); the old early return left the foreground service
-    // permanently off in exactly those cases. Android 12+ still enforces its
-    // own background-start rules, so the attempt is wrapped below.
     if (!AppForegroundedSingleton.isForegrounded) {
       Log.i(TAG, "Attempting foreground location service from a background context")
     }
@@ -274,44 +316,46 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
       return
     }
 
-    // Foreground service is requested but not running.
-    if (mService == null) {
+    val serviceOptions = options.getArguments(FOREGROUND_SERVICE_KEY).toBundle()
+
+    // Foreground service is requested but not bound/running.
+    if (mService == null && mServiceConnection == null) {
       try {
         val serviceIntent = Intent(context, LocationTaskService::class.java)
         val extras = Bundle()
-        val serviceOptions = options.getArguments(FOREGROUND_SERVICE_KEY).toBundle()
-
         // extras param name is appId for legacy reasons
         extras.putString("appId", task.appScopeKey)
         extras.putString("taskName", task.name)
         extras.putBoolean("killService", serviceOptions.getBoolean("killServiceOnDestroy", false))
+        extras.putBundle("serviceOptions", serviceOptions)
         serviceIntent.putExtras(extras)
         context.startForegroundService(serviceIntent)
-        context.bindService(
-          serviceIntent,
-          object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName, service: IBinder) {
-              mService = (service as? ServiceBinder)?.service
-              mService?.let {
-                it.setParentContext(context)
-                it.startForeground(serviceOptions)
-              }
-            }
 
-            override fun onServiceDisconnected(name: ComponentName) {
-              mService?.stop()
-              mService = null
+        val connection = object : ServiceConnection {
+          override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            mService = (service as? ServiceBinder)?.service
+            mService?.let {
+              it.setParentContext(context)
+              it.startForeground(serviceOptions)
             }
-          },
-          Context.BIND_AUTO_CREATE
-        )
+          }
+
+          override fun onServiceDisconnected(name: ComponentName) {
+            mService = null
+            mServiceConnection = null
+          }
+        }
+        mServiceConnection = connection
+        context.bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
       } catch (e: Throwable) {
+        mServiceConnection = null
+        mService = null
         Log.w(TAG, "Could not start foreground location service", e)
       }
     } else {
-      // Restart the service with new service options.
+      // Refresh notification with updated service options.
       try {
-        mService?.startForeground(options.getArguments(FOREGROUND_SERVICE_KEY).toBundle())
+        mService?.startForeground(serviceOptions)
       } catch (e: Throwable) {
         Log.w(TAG, "Could not restart foreground location service", e)
       }
@@ -319,9 +363,33 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
   }
 
   private fun stopForegroundService() {
+    mServiceConnection?.let { conn ->
+      try {
+        context?.unbindService(conn)
+      } catch (_: Throwable) {}
+    }
+    mServiceConnection = null
     try {
       mService?.stop()
     } catch (_: Throwable) {}
+    mService = null
+  }
+
+  private fun shouldEmitLocation(location: Location): Boolean {
+    val timestamp = location.time
+    if (timestamp > sLastTimestamp) {
+      sLastTimestamp = timestamp
+      return true
+    }
+    // Allow sharp accuracy upgrades even if GNSS vs Network clocks skew slightly.
+    val prev = mLastReportedLocation
+    val isAccuracyUpgrade = prev != null &&
+      location.hasAccuracy() &&
+      prev.hasAccuracy() &&
+      location.accuracy <= 35f &&
+      location.accuracy < prev.accuracy * 0.5f &&
+      (sLastTimestamp - timestamp) < 15_000L
+    return isAccuracyUpgrade
   }
 
   /**
@@ -334,13 +402,9 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
     val data: MutableList<PersistableBundle> = ArrayList()
     var lastReported: Location? = null
     for (location in locations) {
-      val timestamp = location.time
-      // Some devices may broadcast the same location multiple times (mostly twice)
-      // so we're filtering out these locations.
-      if (timestamp > sLastTimestamp) {
+      if (shouldEmitLocation(location)) {
         val bundle = LocationResponse(location).toBundle(PersistableBundle::class.java)
         data.add(bundle)
-        sLastTimestamp = timestamp
         lastReported = location
       }
     }
@@ -368,24 +432,19 @@ class LocationTaskConsumer(context: Context, taskManagerUtils: TaskManagerUtilsI
     }
     val context = context.applicationContext
     val data: MutableList<PersistableBundle> = ArrayList()
+    var lastAccepted: Location? = null
     for (location in mDeferredLocations) {
-      val timestamp = location.time
-
-      // Some devices may broadcast the same location multiple times (mostly twice) so we're filtering out these locations,
-      // so only one location at the specific timestamp can schedule a job.
-      if (timestamp > sLastTimestamp) {
+      if (shouldEmitLocation(location)) {
         val bundle = LocationResponse(location).toBundle(PersistableBundle::class.java)
         data.add(bundle)
-        sLastTimestamp = timestamp
+        lastAccepted = location
       }
     }
     if (data.isNotEmpty()) {
-      // Save last reported location, reset the distance and clear a list of locations.
-      mLastReportedLocation = mDeferredLocations[mDeferredLocations.size - 1]
+      mLastReportedLocation = lastAccepted ?: mDeferredLocations[mDeferredLocations.size - 1]
       mDeferredDistance = 0.0
       mDeferredLocations.clear()
 
-      // Schedule new job.
       taskManagerUtils.scheduleJob(context, mTask, data)
     }
   }

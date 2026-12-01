@@ -81,6 +81,8 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
   private val mLocationCallbacks = HashMap<Int, LocationCallback>()
   private val mLocationRequests = HashMap<Int, LocationRequest>()
   private val mNativeLocationListeners = HashMap<Int, LocationListener>()
+  private val mBestStreamFixes = HashMap<Int, Location>()
+  private val mStreamLock = Any()
   private var mPendingLocationRequests = ArrayList<LocationActivityResultListener>()
   private lateinit var mContext: Context
   private lateinit var mSensorManager: SensorManager
@@ -308,11 +310,16 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
     }
 
     AsyncFunction("enableNetworkProviderAsync") Coroutine { ->
-      if (LocationHelpers.hasNetworkProviderEnabled(mContext)) {
-        return@Coroutine null
+      if (!LocationHelpers.isGooglePlayServicesAvailable(mContext)) {
+        if (LocationHelpers.hasNetworkProviderEnabled(mContext)) {
+          return@Coroutine null
+        }
+        throw LocationSettingsUnsatisfiedException()
       }
 
-      val locationRequest = LocationHelpers.prepareLocationRequest(LocationOptions())
+      val locationRequest = LocationHelpers.prepareLocationRequest(
+        LocationOptions(accuracy = ACCURACY_HIGH)
+      )
 
       return@Coroutine suspendCoroutine<String?> { continuation ->
         addPendingLocationRequest(
@@ -349,7 +356,12 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
       if (!AppForegroundedSingleton.isForegrounded && appContext.currentActivity != null) {
         AppForegroundedSingleton.isForegrounded = true
       }
-      if (!AppForegroundedSingleton.isForegrounded && options.foregroundService != null) {
+      val alreadyRunning = try {
+        mTaskManager.taskHasConsumerOfClass(taskName, LocationTaskConsumer::class.java)
+      } catch (_: Throwable) {
+        false
+      }
+      if (!AppForegroundedSingleton.isForegrounded && options.foregroundService != null && !alreadyRunning) {
         throw ForegroundServiceStartNotAllowedException()
       }
 
@@ -570,13 +582,35 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
     LocationHelpers.requestSingleLocation(mContext, mLocationProvider, currentLocationRequest, promise)
   }
 
+  private fun emitIfBetterStreamFix(requestId: Int?, location: Location, callbacks: LocationRequestCallbacks) {
+    val accepted = if (requestId == null) {
+      true
+    } else {
+      synchronized(mStreamLock) {
+        val current = mBestStreamFixes[requestId]
+        if (LocationHelpers.isBetterLocation(location, current)) {
+          mBestStreamFixes[requestId] = location
+          true
+        } else {
+          false
+        }
+      }
+    }
+    if (accepted) {
+      callbacks.onLocationChanged(location)
+    }
+  }
+
   fun requestLocationUpdates(locationRequest: LocationRequest, requestId: Int?, callbacks: LocationRequestCallbacks) {
     if (requestId != null) {
       mLocationRequests[requestId] = locationRequest
+      synchronized(mStreamLock) {
+        mBestStreamFixes.remove(requestId)
+      }
     }
 
-    // Always attach native LocationManager listeners (GPS, Network, Passive, Fused)
-    // so offline handsets and non-GMS / HMS devices always receive hardware fixes.
+    // Attach native LocationManager listeners (GPS, Network, Fused) so offline
+    // handsets and non-GMS / HMS devices always receive hardware fixes.
     requestNativeLocationUpdates(locationRequest, requestId, callbacks)
 
     if (!LocationHelpers.isGooglePlayServicesAvailable(mContext)) {
@@ -588,7 +622,7 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
       override fun onLocationResult(locationResult: LocationResult) {
         val location = locationResult.lastLocation
         if (location != null) {
-          callbacks.onLocationChanged(location)
+          emitIfBetterStreamFix(requestId, location, callbacks)
         }
       }
     }
@@ -599,14 +633,14 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
 
     try {
       locationProvider.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper())
-        .addOnFailureListener {
-          LocationHelpers.sGooglePlayServicesBroken = true
+        .addOnFailureListener { err ->
+          LocationHelpers.maybeMarkGmsUnavailable(mContext, err)
         }
         .addOnSuccessListener {
           callbacks.onRequestSuccess()
         }
-    } catch (_: Throwable) {
-      LocationHelpers.sGooglePlayServicesBroken = true
+    } catch (err: Throwable) {
+      LocationHelpers.maybeMarkGmsUnavailable(mContext, err)
     }
   }
 
@@ -623,14 +657,9 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
       mLocationRequests[requestId] = locationRequest
     }
 
-    var bestCurrent: Location? = null
-
     val nativeListener = object : LocationListener {
       override fun onLocationChanged(location: Location) {
-        if (LocationHelpers.isBetterLocation(location, bestCurrent)) {
-          bestCurrent = location
-          callbacks.onLocationChanged(location)
-        }
+        emitIfBetterStreamFix(requestId, location, callbacks)
       }
       override fun onProviderDisabled(p: String) {}
       override fun onProviderEnabled(p: String) {}
@@ -648,19 +677,35 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
     try {
       val lastKnown = LocationHelpers.getLastKnownLocationFromLocationManager(mContext)
       if (lastKnown != null && (System.currentTimeMillis() - lastKnown.time) < 30_000L && lastKnown.accuracy <= 50f) {
-        bestCurrent = lastKnown
-        callbacks.onLocationChanged(lastKnown)
+        emitIfBetterStreamFix(requestId, lastKnown, callbacks)
       }
 
       val all = try { lm.allProviders } catch (_: Throwable) { emptyList<String>() }
-      val providers = (all + listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, "fused")).distinct()
+      val providers = (listOf(LocationManager.GPS_PROVIDER, "fused", LocationManager.NETWORK_PROVIDER) + all)
+        .filter { it != LocationManager.PASSIVE_PROVIDER }
+        .distinct()
 
       var registeredAny = false
       for (p in providers) {
         try {
-          if (lm.isProviderEnabled(p) || p == LocationManager.PASSIVE_PROVIDER) {
+          if (lm.isProviderEnabled(p)) {
             lm.requestLocationUpdates(
               p,
+              locationRequest.intervalMillis,
+              locationRequest.minUpdateDistanceMeters,
+              nativeListener,
+              Looper.getMainLooper()
+            )
+            registeredAny = true
+          }
+        } catch (_: Throwable) {}
+      }
+
+      if (!registeredAny) {
+        try {
+          if (lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER) || all.contains(LocationManager.PASSIVE_PROVIDER)) {
+            lm.requestLocationUpdates(
+              LocationManager.PASSIVE_PROVIDER,
               locationRequest.intervalMillis,
               locationRequest.minUpdateDistanceMeters,
               nativeListener,
@@ -709,19 +754,24 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
       executePendingRequests(Activity.RESULT_OK)
     }
     task.addOnFailureListener { e: Exception ->
-      val statusCode = (e as ApiException).statusCode
+      val statusCode = (e as? ApiException)?.statusCode
       if (statusCode == CommonStatusCodes.RESOLUTION_REQUIRED) {
-        // Location settings are not satisfied, but this can be fixed by showing the user a dialog.
-        // Show the dialog by calling startResolutionForResult(), and check the result in onActivityResult().
+        val activity = appContext.currentActivity
+        if (activity == null) {
+          executePendingRequests(Activity.RESULT_CANCELED)
+          return@addOnFailureListener
+        }
         try {
           val resolvable = e as ResolvableApiException
           mUIManager.registerActivityEventListener(this@LocationModule)
-          resolvable.startResolutionForResult(appContext.throwingActivity, CHECK_SETTINGS_REQUEST_CODE)
-        } catch (e: Throwable) {
-          // Ignore the error.
+          resolvable.startResolutionForResult(activity, CHECK_SETTINGS_REQUEST_CODE)
+        } catch (_: Throwable) {
+          try {
+            mUIManager.unregisterActivityEventListener(this@LocationModule)
+          } catch (_: Throwable) {}
           executePendingRequests(Activity.RESULT_CANCELED)
         }
-      } else { // Location settings are not satisfied. However, we have no way to fix the settings so we won't show the dialog.
+      } else {
         executePendingRequests(Activity.RESULT_CANCELED)
       }
     }
@@ -877,6 +927,9 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
     for (requestId in mNativeLocationListeners.keys.toList()) {
       pauseLocationUpdatesForRequest(requestId)
     }
+    synchronized(mStreamLock) {
+      mBestStreamFixes.clear()
+    }
   }
 
   private fun pauseLocationUpdatesForRequest(requestId: Int) {
@@ -900,6 +953,9 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
     mLocationCallbacks.remove(requestId)
     mLocationRequests.remove(requestId)
     mNativeLocationListeners.remove(requestId)
+    synchronized(mStreamLock) {
+      mBestStreamFixes.remove(requestId)
+    }
   }
 
   private fun resumeLocationUpdates() {
@@ -909,6 +965,9 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
         val locationRequest = mLocationRequests[requestId] ?: continue
         try {
           mLocationProvider.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper())
+            .addOnFailureListener { err ->
+              LocationHelpers.maybeMarkGmsUnavailable(mContext, err)
+            }
         } catch (e: Throwable) {
           Log.e(TAG, "Error occurred while resuming GMS location updates: $e")
         }
@@ -918,16 +977,33 @@ class LocationModule : Module(), SensorEventListener, ActivityEventListener {
     val lm = mContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
     if (lm != null) {
       val all = try { lm.allProviders } catch (_: Throwable) { emptyList<String>() }
-      val providers = (all + listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, "fused")).distinct()
+      val providers = (listOf(LocationManager.GPS_PROVIDER, "fused", LocationManager.NETWORK_PROVIDER) + all)
+        .filter { it != LocationManager.PASSIVE_PROVIDER }
+        .distinct()
 
       for (requestId in mNativeLocationListeners.keys.toList()) {
         val nativeListener = mNativeLocationListeners[requestId] ?: continue
         val locationRequest = mLocationRequests[requestId] ?: continue
+        var registeredAny = false
         for (p in providers) {
           try {
-            if (lm.isProviderEnabled(p) || p == LocationManager.PASSIVE_PROVIDER) {
+            if (lm.isProviderEnabled(p)) {
               lm.requestLocationUpdates(
                 p,
+                locationRequest.intervalMillis,
+                locationRequest.minUpdateDistanceMeters,
+                nativeListener,
+                Looper.getMainLooper()
+              )
+              registeredAny = true
+            }
+          } catch (_: Throwable) {}
+        }
+        if (!registeredAny) {
+          try {
+            if (lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER) || all.contains(LocationManager.PASSIVE_PROVIDER)) {
+              lm.requestLocationUpdates(
+                LocationManager.PASSIVE_PROVIDER,
                 locationRequest.intervalMillis,
                 locationRequest.minUpdateDistanceMeters,
                 nativeListener,
