@@ -493,3 +493,59 @@ export function compareCircleVsPolygon({
     verdictMatch: circleEval ? polyEval.inside === circleEval.inside : null,
   };
 }
+
+/**
+ * Parse a persisted JSON polygon string into validated, bounded vertices.
+ * Returns null if missing, malformed, or fewer than MIN_VALID_POLYGON_VERTICES (3).
+ */
+export function parsePolygonJson(raw: string | null | undefined): GeoVertex[] | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const vertices: GeoVertex[] = [];
+    for (const item of parsed) {
+      if (!isValidVertex(item)) return null;
+      vertices.push({
+        latitude: Number(Number(item.latitude).toFixed(6)),
+        longitude: Number(Number(item.longitude).toFixed(6)),
+      });
+      if (vertices.length >= MAX_POLYGON_CORNERS) break;
+    }
+    return vertices.length >= MIN_VALID_POLYGON_VERTICES ? vertices : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Serialize validated corner vertices to compact JSON, or null if < 3 valid points. */
+export function serializePolygonJson(
+  vertices: readonly GeoVertex[] | null | undefined
+): string | null {
+  if (!Array.isArray(vertices) || vertices.length < MIN_VALID_POLYGON_VERTICES) return null;
+  const out: GeoVertex[] = [];
+  for (const v of vertices.slice(0, MAX_POLYGON_CORNERS)) {
+    if (!isValidVertex(v)) return null;
+    out.push({
+      latitude: Number(Number(v.latitude).toFixed(6)),
+      longitude: Number(Number(v.longitude).toFixed(6)),
+    });
+  }
+  return out.length >= MIN_VALID_POLYGON_VERTICES ? JSON.stringify(out) : null;
+}
+
+/** Maximum vertex distance in metres from the polygon centroid (bounding radius). */
+export function polygonBoundingRadiusMeters(vertices: readonly GeoVertex[]): number {
+  if (vertices.length < MIN_VALID_POLYGON_VERTICES) return 0;
+  const centroid = polygonCentroid(vertices);
+  if (!centroid) return 0;
+  let maxDist = 0;
+  for (const v of vertices) {
+    if (!isValidVertex(v)) continue;
+    const d = localHaversineMeters(centroid.latitude, centroid.longitude, v.latitude, v.longitude);
+    if (d > maxDist) maxDist = d;
+  }
+  return maxDist;
+}

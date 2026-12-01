@@ -157,3 +157,29 @@ test("markerLines falls back to an off-site label", () => {
   assert.match(lines[2], /Outside every fence/);
   assert.equal(lines.includes(""), false);
 });
+
+test("findContainingFence enforces polygon geometry when geofenceShape is Polygon", () => {
+  const polygonSite = {
+    id: 10,
+    branch: "Mineasy Head Office",
+    latitude: -20.185389,
+    longitude: 28.55356,
+    radiusMeters: 90,
+    geofenceShape: "Polygon" as const,
+    geofencePolygon: [
+      { latitude: -20.1852, longitude: 28.553 },
+      { latitude: -20.1852, longitude: 28.5541 },
+      { latitude: -20.1854, longitude: 28.5542 },
+      { latitude: -20.18555, longitude: 28.5541 },
+      { latitude: -20.18555, longitude: 28.553 },
+    ],
+  };
+
+  // Inside western corner of yard (~58m from center, inside pentagon)
+  const insideHit = findContainingFence([polygonSite], -20.18538, 28.55308);
+  assert.equal(insideHit?.site.id, 10);
+
+  // Just north across the street (~35m from center — INSIDE 90m bounding circle, OUTSIDE pentagon!)
+  const outsideStreet = findContainingFence([polygonSite], -20.18508, 28.55356);
+  assert.equal(outsideStreet, null);
+});

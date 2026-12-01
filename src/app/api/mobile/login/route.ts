@@ -170,13 +170,23 @@ export async function POST(request: NextRequest): Promise<Response> {
   // ── 4. Every site this phone may clock in at ─────────────────────────
   // Mobile-capable AND geo-ready, across the whole Branches table — this is
   // what makes "clock in wherever you are" work without a rebuild.
-  const fences = await listMobileFences();
+  const fences = (await listMobileFences()).map((fence) => ({
+    id: fence.id,
+    branch: fence.branch,
+    method: fence.method,
+    latitude: fence.latitude,
+    longitude: fence.longitude,
+    radiusMeters: fence.radiusMeters,
+    geofenceShape: fence.geofenceShape,
+    geofencePolygon: fence.geofencePolygon,
+  }));
 
   // The roster branch is display-only now: it feeds the "Home site" row and
   // the offline-queue badge. It gates nothing.
   const home = await resolveGeofenceLocation({ employeeBranch: employee.Branch_Name });
   const homeConfigured = home
-    ? isFiniteCoordinate(home.latitude, home.longitude) && isValidRadius(home.radiusMeters)
+    ? (home.geofenceShape === "Polygon" && (home.geofencePolygon?.length ?? 0) >= 3) ||
+      (isFiniteCoordinate(home.latitude, home.longitude) && isValidRadius(home.radiusMeters))
     : false;
 
   const firstName = employee.Full_Name.split(" ")[0];
@@ -205,6 +215,8 @@ export async function POST(request: NextRequest): Promise<Response> {
           latitude: home.latitude,
           longitude: home.longitude,
           radiusMeters: home.radiusMeters,
+          geofenceShape: home.geofenceShape,
+          geofencePolygon: home.geofencePolygon ?? null,
         }
       : null,
     fences,

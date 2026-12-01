@@ -2,16 +2,13 @@
 
 /**
  * ============================================================================
- *  PentagonGeofenceDemo — Interactive Corner-Pin Geofence Lab (Demo Sandbox)
+ *  PentagonGeofenceDemo — Corner-Pin Polygon Geofence Editor & Live Switch
  * ============================================================================
  *
- *  Lets admins preview exact multi-corner boundaries (5-corner pentagon by
- *  default; 4–8 corners supported for rectangular or L-shaped compounds) over
- *  any real branch WITHOUT touching the database or live clocking enforcement.
- *
- *  • Draft boundaries persist strictly in browser `localStorage`.
- *  • Side-by-side simulator tests any GPS coordinate against BOTH the new
- *    polygon and the branch's saved circular radius.
+ *  Lets admins mark exact 4–8 corner compound boundaries (5-corner pentagon
+ *  by default), simulate GPS punches against both polygon and circular radii,
+ *  save corners to SQLite/Turso per branch, and toggle Pentagon geofencing
+ *  ON or OFF at any time without erasing existing circular radii.
  */
 
 import { useMemo, useState, useSyncExternalStore } from "react";
@@ -36,7 +33,7 @@ import {
   type CircleBaseline,
   type GeoVertex,
 } from "@/lib/polygon-geofence";
-import type { BranchDto } from "@/lib/types";
+import type { BranchDto, GeofenceShape } from "@/lib/types";
 import MapCanvas, {
   type MapCircle,
   type MapMarker,
@@ -61,7 +58,7 @@ export interface PentagonDraft {
 export type PentagonDraftMap = Record<string, PentagonDraft>;
 
 /* ================================================================== */
-/* Shared browser localStorage store (zero useEffect setState)         */
+/* Legacy localStorage preview store (for 1-click draft import)        */
 /* ================================================================== */
 
 const EMPTY_DRAFTS: PentagonDraftMap = {};
@@ -146,38 +143,25 @@ function subscribePentagonDrafts(listener: () => void): () => void {
   };
 }
 
-function commitDraftMap(next: PentagonDraftMap) {
-  cachedDraftMap = next;
-  if (typeof window !== "undefined") {
-    try {
-      const json = JSON.stringify(next);
-      cachedRawJson = json;
-      window.localStorage.setItem(PENTAGON_DEMO_STORAGE_KEY, json);
-    } catch {
-      // Ignore storage quota / private mode failures in demo sandbox.
-    }
+function clearLocalDraft(branchId: number) {
+  if (typeof window === "undefined") return;
+  try {
+    const current = getPentagonDraftsSnapshot();
+    const key = String(branchId);
+    if (!(key in current)) return;
+    const copy = { ...current };
+    delete copy[key];
+    const json = JSON.stringify(copy);
+    cachedRawJson = json;
+    cachedDraftMap = copy;
+    window.localStorage.setItem(PENTAGON_DEMO_STORAGE_KEY, json);
+    notifyDraftListeners();
+  } catch {
+    // Ignore storage errors.
   }
-  notifyDraftListeners();
 }
 
-function saveBranchDraft(draft: PentagonDraft) {
-  const current = getPentagonDraftsSnapshot();
-  commitDraftMap({
-    ...current,
-    [String(draft.branchId)]: draft,
-  });
-}
-
-function deleteBranchDraft(branchId: number) {
-  const current = getPentagonDraftsSnapshot();
-  const key = String(branchId);
-  if (!(key in current)) return;
-  const copy = { ...current };
-  delete copy[key];
-  commitDraftMap(copy);
-}
-
-/** Reactive subscription to browser-local Pentagon geofence drafts. */
+/** Reactive subscription to any legacy browser-local Pentagon preview drafts. */
 export function usePentagonDrafts(): PentagonDraftMap {
   return useSyncExternalStore(
     subscribePentagonDrafts,
@@ -221,6 +205,8 @@ export interface PentagonGeofenceDemoProps {
   branches: BranchDto[];
   selectedBranchId: number | null;
   onSelectBranchId: (branchId: number) => void;
+  pentagonEnabled: boolean;
+  onSaved: () => void | Promise<void>;
   onClose?: () => void;
 }
 
@@ -228,17 +214,23 @@ export default function PentagonGeofenceDemo({
   branches,
   selectedBranchId,
   onSelectBranchId,
+  pentagonEnabled,
+  onSaved,
   onClose,
 }: PentagonGeofenceDemoProps) {
-  const drafts = usePentagonDrafts();
+  const localDrafts = usePentagonDrafts();
 
   const [interactionMode, setInteractionMode] = useState<"place" | "simulate">("place");
   const [showLiveCircle, setShowLiveCircle] = useState(true);
+  const [editedVerticesByBranch, setEditedVerticesByBranch] = useState<Record<number, GeoVertex[]>>({});
   const [targetCornersByBranch, setTargetCornersByBranch] = useState<Record<number, number>>({});
   const [testPointsByBranch, setTestPointsByBranch] = useState<Record<number, GeoVertex | null>>({});
   const [focus, setFocus] = useState<{ latitude: number; longitude: number; zoom?: number } | null>(null);
   const [locating, setLocating] = useState(false);
   const [geoNotice, setGeoNotice] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
 
   // Pick active branch: explicit prop → first branch with coords → first branch.
@@ -258,18 +250,35 @@ export default function PentagonGeofenceDemo({
     );
   }, [branches, selectedBranchId]);
 
-  const savedDraft = activeBranch ? drafts[String(activeBranch.id)] : undefined;
+  const savedVertices: GeoVertex[] = useMemo(
+    () => activeBranch?.geofencePolygon ?? [],
+    [activeBranch]
+  );
+
+  const hasUnsavedChanges = Boolean(
+    activeBranch && Object.prototype.hasOwnProperty.call(editedVerticesByBranch, activeBranch.id)
+  );
+
+  const vertices: GeoVertex[] = useMemo(() => {
+    if (!activeBranch) return [];
+    if (Object.prototype.hasOwnProperty.call(editedVerticesByBranch, activeBranch.id)) {
+      return editedVerticesByBranch[activeBranch.id];
+    }
+    return savedVertices;
+  }, [activeBranch, editedVerticesByBranch, savedVertices]);
 
   const targetCorners = useMemo(() => {
     if (activeBranch && targetCornersByBranch[activeBranch.id] !== undefined) {
       return clampCornerCount(targetCornersByBranch[activeBranch.id]);
     }
-    if (savedDraft) return clampCornerCount(savedDraft.cornerCount);
+    if (vertices.length >= MIN_POLYGON_CORNERS && vertices.length <= MAX_POLYGON_CORNERS) {
+      return clampCornerCount(vertices.length);
+    }
     return DEFAULT_CORNER_COUNT;
-  }, [activeBranch, targetCornersByBranch, savedDraft]);
+  }, [activeBranch, targetCornersByBranch, vertices.length]);
 
-  const vertices: GeoVertex[] = useMemo(() => savedDraft?.vertices ?? [], [savedDraft]);
   const testPoint: GeoVertex | null = activeBranch ? (testPointsByBranch[activeBranch.id] ?? null) : null;
+  const legacyLocalDraft = activeBranch ? localDrafts[String(activeBranch.id)] : undefined;
 
   const branchHasCoords = Boolean(
     activeBranch &&
@@ -284,8 +293,11 @@ export default function PentagonGeofenceDemo({
     if (branchHasCoords && activeBranch) {
       return { latitude: activeBranch.latitude!, longitude: activeBranch.longitude! };
     }
+    if (savedVertices.length > 0) {
+      return polygonCentroid(savedVertices) ?? savedVertices[0];
+    }
     return FALLBACK_CENTER;
-  }, [branchHasCoords, activeBranch]);
+  }, [branchHasCoords, activeBranch, savedVertices]);
 
   const circleBaseline: CircleBaseline | null = useMemo(() => {
     if (
@@ -305,9 +317,9 @@ export default function PentagonGeofenceDemo({
   }, [branchHasCoords, activeBranch]);
 
   const defaultZoom = useMemo(() => {
-    if (!branchHasCoords) return 13;
+    if (!branchHasCoords && savedVertices.length === 0) return 13;
     return zoomForRadius(circleBaseline?.radiusMeters ?? DEFAULT_SEED_RADIUS_M);
-  }, [branchHasCoords, circleBaseline]);
+  }, [branchHasCoords, savedVertices.length, circleBaseline]);
 
   // Polygon geometry metrics even before a test point is dropped.
   const selfIntersecting = useMemo(() => hasSelfIntersection(vertices), [vertices]);
@@ -332,7 +344,6 @@ export default function PentagonGeofenceDemo({
     return ((areaSqMeters - circleAreaM2) / circleAreaM2) * 100;
   }, [circleBaseline, circleAreaM2, vertices.length, areaSqMeters]);
 
-  // Simulated GPS punch evaluation.
   const comparison = useMemo(() => {
     if (!testPoint || vertices.length < MIN_VALID_POLYGON_VERTICES) return null;
     return compareCircleVsPolygon({
@@ -363,25 +374,145 @@ export default function PentagonGeofenceDemo({
   }, [testPoint, vertices]);
 
   /* ---------------------------------------------------------------- */
-  /* Mutations                                                        */
+  /* Local edit & server persistence mutations                        */
   /* ---------------------------------------------------------------- */
 
-  function persistVertices(nextVertices: GeoVertex[], nextCornerCount = targetCorners) {
+  function stageVertices(nextVertices: GeoVertex[]) {
     if (!activeBranch) return;
-    if (nextVertices.length === 0) {
-      deleteBranchDraft(activeBranch.id);
-      return;
-    }
-    saveBranchDraft({
-      branchId: activeBranch.id,
-      branchName: activeBranch.name,
-      cornerCount: clampCornerCount(nextCornerCount),
-      vertices: nextVertices.map((v) => ({
+    setEditedVerticesByBranch((prev) => ({
+      ...prev,
+      [activeBranch.id]: nextVertices.map((v) => ({
         latitude: roundCoord(v.latitude),
         longitude: roundCoord(v.longitude),
       })),
-      updatedAt: new Date().toISOString(),
+    }));
+    setSaveError(null);
+    setSaveSuccess(null);
+  }
+
+  function discardEdits() {
+    if (!activeBranch) return;
+    setEditedVerticesByBranch((prev) => {
+      const next = { ...prev };
+      delete next[activeBranch.id];
+      return next;
     });
+    setSaveError(null);
+    setSaveSuccess(null);
+  }
+
+  async function persistBranchPatch(
+    branchId: number,
+    payload: Record<string, unknown>,
+    successMsg: string,
+    clearEdited = true
+  ) {
+    if (saving) return;
+    setSaving(true);
+    setSaveError(null);
+    setSaveSuccess(null);
+    try {
+      const res = await fetch(`/api/settings/branches/${branchId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || !json?.ok) {
+        setSaveError(json?.error ?? "Could not save pentagon settings.");
+        return;
+      }
+      if (clearEdited) {
+        setEditedVerticesByBranch((prev) => {
+          const next = { ...prev };
+          delete next[branchId];
+          return next;
+        });
+        clearLocalDraft(branchId);
+      }
+      await onSaved();
+      setSaveSuccess(successMsg);
+    } catch {
+      setSaveError("Could not reach the server to save pentagon settings.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleToggleBranchLive() {
+    if (!activeBranch || saving) return;
+    const currentlyPolygon = activeBranch.geofenceShape === "Polygon";
+    if (currentlyPolygon) {
+      // Turn OFF: fall back to circular radius while keeping saved corners intact.
+      await persistBranchPatch(
+        activeBranch.id,
+        {
+          geofenceShape: "Circle",
+          ...(vertices.length >= MIN_VALID_POLYGON_VERTICES
+            ? { geofencePolygon: vertices }
+            : {}),
+        },
+        `Pentagon turned OFF for ${activeBranch.name} — live mobile punches now use circular radius.`,
+        vertices.length >= MIN_VALID_POLYGON_VERTICES
+      );
+      return;
+    }
+
+    // Turn ON: validate polygon corners first.
+    if (vertices.length < MIN_VALID_POLYGON_VERTICES) {
+      setSaveError(
+        `Place at least ${MIN_VALID_POLYGON_VERTICES} corners (or click “Seed Fence”) before turning Pentagon ON.`
+      );
+      return;
+    }
+    if (selfIntersecting) {
+      setSaveError("Crossing edges detected — click “Auto-Order Clockwise” before turning Pentagon ON.");
+      return;
+    }
+
+    await persistBranchPatch(
+      activeBranch.id,
+      {
+        geofenceShape: "Polygon",
+        geofencePolygon: vertices,
+      },
+      pentagonEnabled
+        ? `Pentagon is now LIVE for ${activeBranch.name} (${vertices.length} corners).`
+        : `Saved & armed ${vertices.length}-corner Pentagon for ${activeBranch.name} (Master Switch is currently OFF).`
+    );
+  }
+
+  async function handleSaveCorners() {
+    if (!activeBranch || saving) return;
+    if (vertices.length === 0) {
+      await persistBranchPatch(
+        activeBranch.id,
+        { geofenceShape: "Circle", geofencePolygon: null },
+        `Cleared corner polygon for ${activeBranch.name}; circular radius remains active.`
+      );
+      return;
+    }
+    if (vertices.length < MIN_VALID_POLYGON_VERTICES) {
+      setSaveError(
+        `Place at least ${MIN_VALID_POLYGON_VERTICES} corners to save, or click Reset to clear.`
+      );
+      return;
+    }
+    if (selfIntersecting) {
+      setSaveError("Crossing edges detected — click “Auto-Order Clockwise” before saving.");
+      return;
+    }
+    const shape: GeofenceShape = activeBranch.geofenceShape;
+    await persistBranchPatch(
+      activeBranch.id,
+      {
+        geofenceShape: shape,
+        geofencePolygon: vertices,
+      },
+      shape === "Polygon"
+        ? `Updated ${vertices.length}-corner live Pentagon for ${activeBranch.name}.`
+        : `Saved ${vertices.length} corners for ${activeBranch.name} (switch Pentagon ON whenever ready).`
+    );
   }
 
   function handleChangeCornerCount(count: number) {
@@ -389,9 +520,7 @@ export default function PentagonGeofenceDemo({
     const clamped = clampCornerCount(count);
     setTargetCornersByBranch((prev) => ({ ...prev, [activeBranch.id]: clamped }));
     if (vertices.length > clamped) {
-      persistVertices(vertices.slice(0, clamped), clamped);
-    } else if (vertices.length > 0) {
-      persistVertices(vertices, clamped);
+      stageVertices(vertices.slice(0, clamped));
     }
   }
 
@@ -406,8 +535,7 @@ export default function PentagonGeofenceDemo({
       targetCorners,
       seedRadius
     );
-    persistVertices(seeded, targetCorners);
-    // Drop simulated worker near the northern edge so admin sees comparison immediately.
+    stageVertices(seeded);
     if (!testPoint) {
       setTestPointsByBranch((prev) => ({
         ...prev,
@@ -422,29 +550,33 @@ export default function PentagonGeofenceDemo({
 
   function handleSortClockwise() {
     if (vertices.length < 3) return;
-    persistVertices(sortVerticesClockwise(vertices));
+    stageVertices(sortVerticesClockwise(vertices));
   }
 
   function handleUndoCorner() {
     if (vertices.length === 0) return;
-    persistVertices(vertices.slice(0, -1));
-    setInteractionMode("place");
+    stageVertices(vertices.slice(0, -1));
   }
 
   function handleRemoveCorner(index: number) {
-    const next = vertices.filter((_, idx) => idx !== index);
-    persistVertices(next);
-    if (next.length < targetCorners) {
-      setInteractionMode("place");
-    }
+    stageVertices(vertices.filter((_, idx) => idx !== index));
   }
 
-  function handleClearDraft() {
+  function handleClearCorners() {
     if (!activeBranch) return;
-    deleteBranchDraft(activeBranch.id);
+    stageVertices([]);
     setTestPointsByBranch((prev) => ({ ...prev, [activeBranch.id]: null }));
-    setInteractionMode("place");
     setGeoNotice(null);
+  }
+
+  function handleImportLocalDraft() {
+    if (!activeBranch || !legacyLocalDraft || legacyLocalDraft.vertices.length === 0) return;
+    setTargetCornersByBranch((prev) => ({
+      ...prev,
+      [activeBranch.id]: clampCornerCount(legacyLocalDraft.vertices.length),
+    }));
+    stageVertices(legacyLocalDraft.vertices);
+    setSaveSuccess("Loaded preview draft corners — click Save Corners or turn Pentagon ON to persist.");
   }
 
   function handleMapClick(lat: number, lng: number) {
@@ -458,8 +590,7 @@ export default function PentagonGeofenceDemo({
 
     if (vertices.length < targetCorners) {
       const next = [...vertices, pt];
-      persistVertices(next);
-      // Automatically switch to worker simulator once the final corner lands.
+      stageVertices(next);
       if (next.length >= targetCorners) {
         setInteractionMode("simulate");
       }
@@ -467,10 +598,8 @@ export default function PentagonGeofenceDemo({
       return;
     }
 
-    // All corners already placed — treat click as updating simulated worker if in place mode?
-    // Keep explicit feedback instead of surprising mutations.
     setGeoNotice(
-      `All ${targetCorners} corners are already placed. Drag pins 1–${targetCorners} to adjust walls, or click “Test Employee GPS” to simulate punches.`
+      `All ${targetCorners} corners are placed. Drag pins 1–${targetCorners} to adjust walls, or click “Test GPS (W)” to test points.`
     );
   }
 
@@ -484,8 +613,7 @@ export default function PentagonGeofenceDemo({
     if (id.startsWith("corner-")) {
       const idx = Number(id.slice("corner-".length));
       if (Number.isInteger(idx) && idx >= 0 && idx < vertices.length) {
-        const next = vertices.map((v, i) => (i === idx ? pt : v));
-        persistVertices(next);
+        stageVertices(vertices.map((v, i) => (i === idx ? pt : v)));
       }
     }
   }
@@ -547,10 +675,10 @@ export default function PentagonGeofenceDemo({
   async function handleCopyJson() {
     if (!activeBranch || vertices.length === 0) return;
     const payload = {
-      demoOnly: true,
       branchId: activeBranch.id,
       branchName: activeBranch.name,
-      shape: vertices.length === 5 ? "Pentagon" : `${vertices.length}-Corner Polygon`,
+      geofenceShape: activeBranch.geofenceShape,
+      pentagonGlobalEnabled: pentagonEnabled,
       cornerCount: vertices.length,
       vertices,
       areaSqMeters: Math.round(areaSqMeters),
@@ -588,7 +716,7 @@ export default function PentagonGeofenceDemo({
     if (vertices.length < 2) return [];
     return [
       {
-        id: "demo-corner-fence",
+        id: "live-corner-fence",
         points: vertices,
         tone: selfIntersecting ? "danger" : "neon",
         fillOpacity: 0.17,
@@ -606,7 +734,7 @@ export default function PentagonGeofenceDemo({
         tone: "muted",
         label: `${activeBranch.name} (Saved centre)`,
         lines: circleBaseline
-          ? [`Live circular radius: ${circleBaseline.radiusMeters} m`]
+          ? [`Circular fallback radius: ${circleBaseline.radiusMeters} m`]
           : ["No circular radius configured yet"],
       });
     }
@@ -635,14 +763,14 @@ export default function PentagonGeofenceDemo({
       const lines: string[] = [];
       if (boundaryEval) {
         lines.push(
-          `Polygon (Demo): ${inside ? "INSIDE" : "OUTSIDE"} · ${boundaryEval.nearestEdgeMeters.toFixed(1)} m to C${boundaryEval.nearestEdgeIndex + 1}–C${((boundaryEval.nearestEdgeIndex + 1) % vertices.length) + 1}`
+          `Pentagon: ${inside ? "INSIDE" : "OUTSIDE"} · ${boundaryEval.nearestEdgeMeters.toFixed(1)} m to C${boundaryEval.nearestEdgeIndex + 1}–C${((boundaryEval.nearestEdgeIndex + 1) % vertices.length) + 1}`
         );
       } else {
         lines.push(`Place at least ${MIN_VALID_POLYGON_VERTICES} corners to evaluate polygon`);
       }
       if (circleOnlyEval && circleBaseline) {
         lines.push(
-          `Live Circle (${circleBaseline.radiusMeters} m): ${circleOnlyEval.inside ? "INSIDE" : "OUTSIDE"} · ${Math.round(circleOnlyEval.distanceMeters)} m from centre`
+          `Circle (${circleBaseline.radiusMeters} m): ${circleOnlyEval.inside ? "INSIDE" : "OUTSIDE"} · ${Math.round(circleOnlyEval.distanceMeters)} m from centre`
         );
       }
       out.push({
@@ -678,7 +806,7 @@ export default function PentagonGeofenceDemo({
   if (!activeBranch) {
     return (
       <div className="rounded-xl border border-white/10 bg-black/25 p-5 text-sm text-muted">
-        Add at least one branch above to try the Pentagon Geofence Lab.
+        Add at least one branch above to configure Pentagon geofencing.
       </div>
     );
   }
@@ -686,6 +814,8 @@ export default function PentagonGeofenceDemo({
   const cornersRemaining = Math.max(0, targetCorners - vertices.length);
   const polygonComplete = vertices.length >= targetCorners;
   const polygonUsable = vertices.length >= MIN_VALID_POLYGON_VERTICES;
+  const isBranchPolygonOn = activeBranch.geofenceShape === "Polygon";
+  const isLiveEnforced = pentagonEnabled && isBranchPolygonOn;
 
   const discrepancy:
     | "agree_inside"
@@ -706,44 +836,135 @@ export default function PentagonGeofenceDemo({
   return (
     <section
       className="relative overflow-hidden rounded-2xl border border-neon/25 bg-[#120922]/90 shadow-[0_18px_50px_rgba(0,0,0,0.45)]"
-      aria-label="Pentagon Geofence Demo Sandbox"
+      aria-label="Pentagon Corner-Pin Geofence Editor"
     >
       <div className="accent-line" aria-hidden="true" />
 
-      {/* Top Sandbox Banner ------------------------------------------- */}
+      {/* Header + Per-Branch Live Switch ------------------------------- */}
       <header className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.08] bg-neon/[0.04] px-4 py-3.5 sm:px-5">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="chip chip--warn">DEMO SANDBOX · NOT ENFORCED LIVE</span>
+            {isLiveEnforced ? (
+              <span className="chip chip--neon">
+                <span className="status-dot status-dot--on" aria-hidden="true" />
+                PENTAGON LIVE · ENFORCED
+              </span>
+            ) : isBranchPolygonOn && !pentagonEnabled ? (
+              <span className="chip chip--warn">MASTER SWITCH OFF · CIRCLE FALLBACK</span>
+            ) : (
+              <span className="chip chip--muted">PENTAGON OFF · CIRCLE ACTIVE</span>
+            )}
             <h3 className="text-xs font-bold tracking-[0.22em] text-ink uppercase">
-              Pentagon &amp; Multi-Corner Geofence Lab
+              Pentagon &amp; Multi-Corner Geofence Editor
             </h3>
           </div>
           <p className="text-[11px] text-muted">
-            Mark exact property corners on the street map (5-corner pentagon by default, 4–8 corners
-            for rectangular or L-shaped compounds). Drafts save only in this browser — live mobile
-            and tablet clocking still use the saved circular geofence.
+            Mark 4–8 property corners (5-corner pentagon default), test GPS punches side-by-side
+            against your circular radius, and switch Pentagon ON or OFF anytime without losing your
+            existing radius.
           </p>
         </div>
-        {onClose ? (
-          <button type="button" onClick={onClose} className="btn btn--ghost flex-none px-3 py-1.5 text-xs">
-            Hide Demo
-          </button>
-        ) : null}
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-black/30 px-3 py-1.5">
+            <span className="text-[10px] font-bold tracking-[0.14em] text-muted uppercase">
+              Branch Pentagon
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={isBranchPolygonOn}
+              aria-label={`Pentagon geofence for ${activeBranch.name}`}
+              disabled={saving}
+              onClick={() => void handleToggleBranchLive()}
+              className={`relative h-6 w-11 flex-none rounded-full border transition-colors disabled:opacity-50 ${
+                isBranchPolygonOn
+                  ? "border-neon/60 bg-neon/25"
+                  : "border-white/15 bg-white/[0.06]"
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 h-4 w-4 rounded-full transition-all ${
+                  isBranchPolygonOn
+                    ? "left-[26px] bg-neon shadow-[0_0_10px_rgba(0,230,118,0.65)]"
+                    : "left-0.5 bg-muted"
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+            <span
+              className={`font-mono text-[11px] font-bold ${
+                isBranchPolygonOn ? "text-neon" : "text-muted"
+              }`}
+            >
+              {isBranchPolygonOn ? "ON" : "OFF"}
+            </span>
+          </div>
+
+          {onClose ? (
+            <button type="button" onClick={onClose} className="btn btn--ghost flex-none px-3 py-1.5 text-xs">
+              Hide Editor
+            </button>
+          ) : null}
+        </div>
       </header>
 
       <div className="space-y-4 p-4 sm:p-5">
+        {activeBranch.clockingMethod === "Biometric" ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warn/35 bg-warn/10 px-3.5 py-2.5 text-xs text-warn">
+            <span>
+              <strong>{activeBranch.name}</strong> is set to <strong>Biometric Only</strong> — mobile GPS
+              clocking is disabled here until you enable Geofence or Hybrid (Both).
+            </span>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() =>
+                void persistBranchPatch(
+                  activeBranch.id,
+                  { clockingMethod: "Both" },
+                  `${activeBranch.name} switched to Hybrid (Both) — mobile clocking enabled.`,
+                  false
+                )
+              }
+              className="flex-none rounded-lg border border-warn/50 bg-warn/20 px-2.5 py-1 text-[10px] font-bold uppercase hover:bg-warn/30 disabled:opacity-50"
+            >
+              Enable Hybrid (Both)
+            </button>
+          </div>
+        ) : null}
+
+        {legacyLocalDraft &&
+        legacyLocalDraft.vertices.length >= MIN_VALID_POLYGON_VERTICES &&
+        savedVertices.length === 0 &&
+        !hasUnsavedChanges ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-neon/35 bg-neon/[0.07] px-3.5 py-2.5 text-xs text-ink">
+            <span>
+              You have a <strong className="text-neon">{legacyLocalDraft.vertices.length}-corner</strong>{" "}
+              browser preview draft for <strong>{activeBranch.name}</strong> ready to save to the
+              database.
+            </span>
+            <button
+              type="button"
+              onClick={handleImportLocalDraft}
+              className="rounded-lg border border-neon/50 bg-neon/15 px-3 py-1 text-[10px] font-bold tracking-[0.12em] text-neon uppercase hover:bg-neon/25"
+            >
+              Load Preview Draft
+            </button>
+          </div>
+        ) : null}
+
         {/* Controls Toolbar ------------------------------------------- */}
         <div className="grid gap-3 rounded-xl border border-white/[0.07] bg-black/25 p-3.5 md:grid-cols-12">
           <div className="md:col-span-5">
             <label
-              htmlFor="pentagon-demo-branch"
+              htmlFor="pentagon-editor-branch"
               className="mb-1.5 block text-[10px] font-bold tracking-[0.18em] text-muted uppercase"
             >
-              Preview Branch (Read-Only)
+              Branch
             </label>
             <select
-              id="pentagon-demo-branch"
+              id="pentagon-editor-branch"
               value={activeBranch.id}
               onChange={(e) => {
                 const nextId = Number(e.target.value);
@@ -751,20 +972,25 @@ export default function PentagonGeofenceDemo({
                   onSelectBranchId(nextId);
                   setFocus(null);
                   setGeoNotice(null);
+                  setSaveError(null);
+                  setSaveSuccess(null);
                 }
               }}
               className="w-full rounded-xl border border-white/10 bg-[#160c28] px-3 py-2 text-sm text-ink outline-none transition focus:border-neon/50"
             >
               {branches.map((b) => {
-                const hasDraft = Boolean(drafts[String(b.id)]?.vertices.length);
-                const radiusInfo =
-                  b.geofenceRadiusMeters !== null && b.geofenceRadiusMeters > 0
-                    ? `Live circle ${b.geofenceRadiusMeters} m`
-                    : "No live circle";
+                const cornerCount = b.geofencePolygon?.length ?? 0;
+                const modeLabel =
+                  b.geofenceShape === "Polygon"
+                    ? pentagonEnabled
+                      ? `Pentagon ON (${cornerCount}c)`
+                      : `Pentagon Paused (${cornerCount}c)`
+                    : b.geofenceRadiusMeters !== null && b.geofenceRadiusMeters > 0
+                      ? `Circle ${b.geofenceRadiusMeters} m`
+                      : "No circle";
                 return (
                   <option key={b.id} value={b.id}>
-                    {b.name} — {radiusInfo}
-                    {hasDraft ? " ★ Draft" : ""}
+                    {b.name} — {modeLabel}
                   </option>
                 );
               })}
@@ -827,7 +1053,7 @@ export default function PentagonGeofenceDemo({
           </div>
         </div>
 
-        {/* Action Strip ----------------------------------------------- */}
+        {/* Action Strip + Save Bar ------------------------------------ */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -860,11 +1086,11 @@ export default function PentagonGeofenceDemo({
             </button>
             <button
               type="button"
-              onClick={handleClearDraft}
+              onClick={handleClearCorners}
               disabled={vertices.length === 0 && !testPoint}
               className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[10px] font-bold tracking-[0.14em] text-muted uppercase transition hover:border-danger/40 hover:text-danger disabled:opacity-40"
             >
-              Reset
+              Clear Corners
             </button>
           </div>
 
@@ -879,7 +1105,7 @@ export default function PentagonGeofenceDemo({
                     : "border-white/10 bg-white/[0.04] text-muted hover:text-ink"
                 }`}
               >
-                {showLiveCircle ? `Hide Live Circle (${circleBaseline.radiusMeters} m)` : "Show Live Circle"}
+                {showLiveCircle ? `Hide Circle (${circleBaseline.radiusMeters} m)` : "Show Circle"}
               </button>
             ) : null}
             <button
@@ -901,8 +1127,37 @@ export default function PentagonGeofenceDemo({
               <IconLocate className="mr-1 inline-block h-3.5 w-3.5 align-[-2px]" />
               Recentre
             </button>
+            {hasUnsavedChanges ? (
+              <button
+                type="button"
+                onClick={discardEdits}
+                disabled={saving}
+                className="rounded-lg border border-white/15 bg-white/[0.05] px-2.5 py-1.5 text-[10px] font-bold tracking-[0.12em] text-muted uppercase transition hover:text-ink"
+              >
+                Discard
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleSaveCorners()}
+              disabled={saving || (vertices.length > 0 && vertices.length < MIN_VALID_POLYGON_VERTICES) || selfIntersecting}
+              className="btn btn--neon px-3 py-1.5 text-[10px]"
+            >
+              {saving ? "Saving…" : hasUnsavedChanges ? "Save Corners" : "Save Polygon"}
+            </button>
           </div>
         </div>
+
+        {saveError ? (
+          <p role="alert" className="rounded-xl border border-danger/40 bg-danger/10 px-3.5 py-2 text-xs text-danger">
+            ✕ {saveError}
+          </p>
+        ) : null}
+        {saveSuccess ? (
+          <p role="status" className="rounded-xl border border-neon/40 bg-neon/10 px-3.5 py-2 text-xs text-neon">
+            ✓ {saveSuccess}
+          </p>
+        ) : null}
 
         {/* Main Workspace: Interactive Map + Diagnostics -------------- */}
         <div className="grid gap-4 lg:grid-cols-12">
@@ -925,7 +1180,7 @@ export default function PentagonGeofenceDemo({
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
               <span>
-                {!branchHasCoords ? (
+                {!branchHasCoords && savedVertices.length === 0 ? (
                   <>
                     <span className="text-warn">No live GPS centre on {activeBranch.name}</span> — map
                     opens at default Bulawayo coordinates. Click anywhere to place corner{" "}
@@ -941,11 +1196,17 @@ export default function PentagonGeofenceDemo({
                 ) : (
                   <>
                     All <span className="font-mono text-neon">{targetCorners}</span> corners placed — drag
-                    any numbered corner pin onto exact gates/walls, or drag{" "}
-                    <span className="font-mono font-bold text-warn">W</span> to test GPS punches.
+                    any numbered pin onto property corners, then click{" "}
+                    <span className="text-ink">Save Corners</span> or toggle{" "}
+                    <span className="text-neon">Branch Pentagon ON</span>.
                   </>
                 )}
               </span>
+              {hasUnsavedChanges ? (
+                <span className="font-mono text-[10px] font-bold text-warn uppercase">
+                  Unsaved corner edits
+                </span>
+              ) : null}
             </div>
 
             {geoNotice ? (
@@ -982,7 +1243,7 @@ export default function PentagonGeofenceDemo({
             <div className="glass-inset space-y-2.5 p-3.5">
               <div className="flex items-center justify-between">
                 <h4 className="text-[10px] font-bold tracking-[0.2em] text-muted uppercase">
-                  Polygon Footprint vs. Live Circle
+                  Polygon Footprint vs. Circle Radius
                 </h4>
                 <span className="font-mono text-[11px] text-neon">
                   {vertices.length}/{targetCorners} corners
@@ -996,7 +1257,7 @@ export default function PentagonGeofenceDemo({
                   </span>
                 </div>
                 <div className="rounded-lg border border-white/[0.06] bg-black/25 px-3 py-2">
-                  <span className="block text-[10px] text-muted uppercase">Live Circle Area</span>
+                  <span className="block text-[10px] text-muted uppercase">Saved Circle Area</span>
                   <span className="mt-0.5 block font-mono text-sm font-bold text-warn">
                     {circleBaseline ? formatArea(circleAreaM2) : "Not configured"}
                   </span>
@@ -1022,9 +1283,10 @@ export default function PentagonGeofenceDemo({
               </div>
               {polygonUsable ? (
                 <p className="text-[11px] text-muted">
-                  Future Phase 2 Android wake-up circle:{" "}
-                  <span className="font-mono text-ink/80">{Math.ceil(boundingRadiusM)} m</span> around
-                  centroid before exact wall containment check.
+                  Mobile wake-up bounding radius:{" "}
+                  <span className="font-mono text-ink/80">{Math.ceil(boundingRadiusM)} m</span> (your
+                  original {circleBaseline?.radiusMeters ? `${circleBaseline.radiusMeters} m ` : ""}
+                  circle is preserved when Pentagon is switched OFF).
                 </p>
               ) : null}
             </div>
@@ -1080,7 +1342,7 @@ export default function PentagonGeofenceDemo({
                       }`}
                     >
                       <span className="block text-[10px] tracking-[0.12em] text-muted uppercase">
-                        Corner Fence (Demo)
+                        Pentagon Fence
                       </span>
                       {boundaryEval ? (
                         <>
@@ -1115,7 +1377,7 @@ export default function PentagonGeofenceDemo({
                       }`}
                     >
                       <span className="block text-[10px] tracking-[0.12em] text-muted uppercase">
-                        Circular Fence (Live)
+                        Circular Fence
                       </span>
                       {circleOnlyEval && circleBaseline ? (
                         <>
@@ -1132,20 +1394,20 @@ export default function PentagonGeofenceDemo({
                           </span>
                         </>
                       ) : (
-                        <span className="mt-0.5 block text-[11px] text-muted">No live circle set</span>
+                        <span className="mt-0.5 block text-[11px] text-muted">No circle set</span>
                       )}
                     </div>
                   </div>
 
                   {discrepancy === "circle_false_accept" ? (
                     <p className="rounded-lg border border-neon/40 bg-neon/10 px-3 py-2 text-[11px] text-neon">
-                      Spillover caught: the current circular radius accepts this outside point, while
-                      the corner fence keeps punches strictly inside your property line.
+                      Spillover caught: the circular radius accepts this outside point, while the
+                      pentagon fence keeps punches strictly inside your property line.
                     </p>
                   ) : discrepancy === "circle_false_reject" ? (
                     <p className="rounded-lg border border-neon/40 bg-neon/10 px-3 py-2 text-[11px] text-neon">
-                      Clipped corner fixed: the current circular radius rejects this corner of your
-                      compound, while the corner fence accepts it cleanly.
+                      Clipped corner fixed: the circular radius rejects this corner of your
+                      compound, while the pentagon fence accepts it cleanly.
                     </p>
                   ) : null}
                 </div>
@@ -1156,7 +1418,7 @@ export default function PentagonGeofenceDemo({
             <div className="glass-inset space-y-2 p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-[10px] font-bold tracking-[0.2em] text-muted uppercase">
-                  Corner Pins (Local Browser Draft)
+                  Saved Corner Coordinates
                 </h4>
                 <button
                   type="button"

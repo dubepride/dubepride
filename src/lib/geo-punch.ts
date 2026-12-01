@@ -46,8 +46,10 @@ import {
   isValidRadius,
   methodAllowsMobile,
 } from "@/lib/geofence";
+import { evaluatePolygonFence } from "@/lib/polygon-geofence";
 import type {
   EmployeeRow,
+  GeofenceShape,
   GeoPunchDetection,
   GeoPunchGeo,
   GeoPunchReason,
@@ -235,6 +237,8 @@ export async function performGeoPunch(input: GeoPunchInput): Promise<GeoPunchOut
         latitude: chosen.site.latitude,
         longitude: chosen.site.longitude,
         radiusMeters: chosen.site.radiusMeters,
+        geofenceShape: chosen.site.geofenceShape,
+        geofencePolygon: chosen.site.geofencePolygon,
       };
     } else {
       insideAnySite = true;
@@ -248,6 +252,8 @@ export async function performGeoPunch(input: GeoPunchInput): Promise<GeoPunchOut
         latitude: hit.site.latitude,
         longitude: hit.site.longitude,
         radiusMeters: hit.site.radiusMeters,
+        geofenceShape: hit.site.geofenceShape,
+        geofencePolygon: hit.site.geofencePolygon,
       };
     }
   }
@@ -262,9 +268,19 @@ export async function performGeoPunch(input: GeoPunchInput): Promise<GeoPunchOut
   }
 
   // ── 3. The geofence must be configured to validate anything ──────────
+  const hasPolygon =
+    location.geofenceShape === "Polygon" &&
+    Array.isArray(location.geofencePolygon) &&
+    location.geofencePolygon.length >= 3;
+  const polyEval = hasPolygon
+    ? evaluatePolygonFence(latitude, longitude, location.geofencePolygon!)
+    : null;
+  const isPolygon = Boolean(hasPolygon && polyEval);
+
   if (
-    !isFiniteCoordinate(location.latitude, location.longitude) ||
-    !isValidRadius(location.radiusMeters)
+    !isPolygon &&
+    (!isFiniteCoordinate(location.latitude, location.longitude) ||
+      !isValidRadius(location.radiusMeters))
   ) {
     return refusal(
       "GEOFENCE_NOT_CONFIGURED",
@@ -273,13 +289,26 @@ export async function performGeoPunch(input: GeoPunchInput): Promise<GeoPunchOut
     );
   }
 
-  const siteLat = Number(location.latitude);
-  const siteLng = Number(location.longitude);
-  const radiusMeters = Number(location.radiusMeters);
+  const siteLat = isFiniteCoordinate(location.latitude, location.longitude)
+    ? Number(location.latitude)
+    : Number(polyEval!.centroid.latitude);
+  const siteLng = isFiniteCoordinate(location.latitude, location.longitude)
+    ? Number(location.longitude)
+    : Number(polyEval!.centroid.longitude);
+  const radiusMeters = isValidRadius(location.radiusMeters)
+    ? Number(location.radiusMeters)
+    : Math.max(25, Math.ceil(polyEval!.boundingRadiusMeters));
 
-  // ── 4. Haversine distance + verdict ──────────────────────────────────
-  const distanceMeters = haversineMetersRounded(latitude, longitude, siteLat, siteLng);
-  const withinGeofence = distanceMeters <= radiusMeters;
+  // ── 4. Distance + geofence containment verdict (Polygon or Circle) ───
+  const centerDistanceMeters = haversineMetersRounded(latitude, longitude, siteLat, siteLng);
+  const edgeDistanceMeters = polyEval ? Math.round(polyEval.nearestEdgeMeters) : null;
+  const withinGeofence = isPolygon ? polyEval!.inside : centerDistanceMeters <= radiusMeters;
+  const distanceMeters = isPolygon
+    ? withinGeofence
+      ? centerDistanceMeters
+      : (edgeDistanceMeters ?? centerDistanceMeters)
+    : centerDistanceMeters;
+  const geofenceShape: GeofenceShape = isPolygon ? "Polygon" : "Circle";
 
   const timestamp = input.timestamp ?? Date.now();
   const direction = input.direction ?? await inferDirection(employee.Employee_ID, timestamp);
@@ -291,6 +320,8 @@ export async function performGeoPunch(input: GeoPunchInput): Promise<GeoPunchOut
     accuracyMeters,
     distanceMeters,
     radiusMeters,
+    geofenceShape,
+    edgeDistanceMeters,
     withinGeofence,
     location: location.label,
     branch: location.branch,
@@ -315,9 +346,11 @@ export async function performGeoPunch(input: GeoPunchInput): Promise<GeoPunchOut
     insideAnySite,
     nearestBranch: nearest?.branch ?? null,
     nearestDistanceMeters: nearest?.distanceMeters ?? null,
+    geofenceShape,
+    edgeDistanceMeters,
   };
 
-  // ── 5a. Inside the radius → a normal Pending punch for the ERP ────────
+  // ── 5a. Inside the geofence → a normal Pending punch for the ERP ─────
   if (withinGeofence) {
     const logId = await insertPunch({
       employeeRef: employee.ERP_User_ID,
@@ -340,7 +373,9 @@ export async function performGeoPunch(input: GeoPunchInput): Promise<GeoPunchOut
     const payload: GeoPunchResponse = {
       ok: true,
       reason: direction === "IN" ? "CLOCKED_IN" : "CLOCKED_OUT",
-      message: `${employee.Full_Name} clocked ${direction === "IN" ? "in" : "out"} — ${distanceMeters} m from ${location.label} (within ${radiusMeters} m).`,
+      message: isPolygon
+        ? `${employee.Full_Name} clocked ${direction === "IN" ? "in" : "out"} — inside ${location.label} pentagon (${edgeDistanceMeters ?? 0} m inside wall).`
+        : `${employee.Full_Name} clocked ${direction === "IN" ? "in" : "out"} — ${distanceMeters} m from ${location.label} (within ${radiusMeters} m).`,
       punch: {
         logId,
         employeeId: employee.Employee_ID,
@@ -357,7 +392,7 @@ export async function performGeoPunch(input: GeoPunchInput): Promise<GeoPunchOut
     return { status: 200, payload };
   }
 
-  // ── 5b. Outside the radius → auditable exception (never queued) ───────
+  // ── 5b. Outside the geofence → auditable exception (never queued) ────
   const logId = await insertPunch({
     employeeRef: employee.ERP_User_ID,
     timestamp,
@@ -380,7 +415,9 @@ export async function performGeoPunch(input: GeoPunchInput): Promise<GeoPunchOut
     ok: false,
     reason: "OUTSIDE_GEOFENCE",
     message: insideAnySite
-      ? `Rejected — ${distanceMeters} m from ${location.label}, outside the ${radiusMeters} m geofence. Logged as an exception.`
+      ? isPolygon
+        ? `Rejected — ${edgeDistanceMeters ?? distanceMeters} m outside ${location.label} pentagon boundary. Logged as an exception.`
+        : `Rejected — ${distanceMeters} m from ${location.label}, outside the ${radiusMeters} m geofence. Logged as an exception.`
       : nearest
         ? `Rejected — you are outside every registered site (nearest is ${nearest.branch}, ${nearest.distanceMeters} m away). Logged as an exception.`
         : "Rejected — you are outside every registered site. Logged as an exception.",

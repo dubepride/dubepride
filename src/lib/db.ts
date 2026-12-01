@@ -54,7 +54,18 @@ import {
   haversineMetersRounded,
   methodAllowsMobile,
   normalizeClockingMethod,
+  normalizeGeofenceShape,
 } from "@/lib/geofence";
+import {
+  distancePointToPolygonEdgeMeters,
+  hasSelfIntersection,
+  isPointInPolygon,
+  parsePolygonJson,
+  polygonBoundingRadiusMeters,
+  polygonCentroid,
+  serializePolygonJson,
+  type GeoVertex,
+} from "@/lib/polygon-geofence";
 import { verifySessionToken } from "@/lib/session";
 import type {
   AccessLevelDto,
@@ -82,6 +93,7 @@ import type {
   FieldTrackerCounts,
   FieldTrackerDevice,
   FieldTrackerSite,
+  GeofenceShape,
   MyPortalPunch,
   PermissionKey,
   PermissionsMap,
@@ -314,7 +326,9 @@ async function migrate(db: Client): Promise<void> {
       Clocking_Method        TEXT    NOT NULL DEFAULT 'Biometric',
       Latitude               REAL,
       Longitude              REAL,
-      Geofence_Radius_Meters INTEGER
+      Geofence_Radius_Meters INTEGER,
+      Geofence_Shape         TEXT    NOT NULL DEFAULT 'Circle',
+      Geofence_Polygon_JSON  TEXT
     );
 
     CREATE TABLE IF NOT EXISTS Access_Levels (
@@ -426,6 +440,8 @@ async function migrate(db: Client): Promise<void> {
   await ensureColumn(db, "Terminals", "Comm_Key", "Comm_Key TEXT DEFAULT ''");
   await ensureColumn(db, "Terminals", "Timezone", "Timezone TEXT NOT NULL DEFAULT 'Africa/Harare'");
   await ensureColumn(db, "Terminals", "Direction_Mode", "Direction_Mode TEXT NOT NULL DEFAULT 'Auto'");
+  await ensureColumn(db, "Branches", "Geofence_Shape", "Geofence_Shape TEXT NOT NULL DEFAULT 'Circle'");
+  await ensureColumn(db, "Branches", "Geofence_Polygon_JSON", "Geofence_Polygon_JSON TEXT");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1414,6 +1430,31 @@ async function ensureSeedAdmin(db: Client): Promise<void> {
 /* Branches (Phase 13 — Settings tab 1)                                */
 /* ------------------------------------------------------------------ */
 
+const PENTAGON_LIVE_ENABLED_KEY = "pentagon_geofence_live_enabled";
+
+/** Global ON/OFF switch for corner-pin polygon geofencing (defaults to ON). */
+export async function isPentagonGeofenceGloballyEnabled(): Promise<boolean> {
+  const db = await getDb();
+  const row = await queryOne<{ v: string }>(
+    db,
+    "SELECT Value AS v FROM App_Meta WHERE Key = ?",
+    PENTAGON_LIVE_ENABLED_KEY
+  );
+  if (!row) return true;
+  return row.v.trim().toLowerCase() !== "false";
+}
+
+/** Toggle the global corner-pin geofencing master switch ON or OFF. */
+export async function setPentagonGeofenceGloballyEnabled(enabled: boolean): Promise<void> {
+  const db = await getDb();
+  await run(
+    db,
+    "INSERT OR REPLACE INTO App_Meta (Key, Value) VALUES (?, ?)",
+    PENTAGON_LIVE_ENABLED_KEY,
+    enabled ? "true" : "false"
+  );
+}
+
 /** Branch list with live headcounts (employees + terminals) per site. */
 export async function listBranches(): Promise<BranchDto[]> {
   const db = await getDb();
@@ -1438,6 +1479,8 @@ export async function listBranches(): Promise<BranchDto[]> {
     latitude: r.Latitude,
     longitude: r.Longitude,
     geofenceRadiusMeters: r.Geofence_Radius_Meters,
+    geofenceShape: normalizeGeofenceShape(r.Geofence_Shape),
+    geofencePolygon: parsePolygonJson(r.Geofence_Polygon_JSON),
   }));
 }
 
@@ -1472,6 +1515,8 @@ export interface ClockingConfigInput {
   latitude?: number | null;
   longitude?: number | null;
   geofenceRadiusMeters?: number | null;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: GeoVertex[] | null;
 }
 
 /** Coerce an untrusted numeric (null/""/NaN → null, else the finite number). */
@@ -1481,25 +1526,91 @@ function coerceCoord(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+function resolvePolygonConfigUpdate({
+  existingShape,
+  existingPolygonRaw,
+  inputShape,
+  inputPolygon,
+}: {
+  existingShape?: string | null;
+  existingPolygonRaw?: string | null;
+  inputShape?: GeofenceShape;
+  inputPolygon?: GeoVertex[] | null;
+}): {
+  shape: GeofenceShape;
+  polygon: GeoVertex[] | null;
+  polygonJson: string | null;
+} {
+  const currentPolygon = parsePolygonJson(existingPolygonRaw);
+  const polygon =
+    inputPolygon !== undefined
+      ? inputPolygon && inputPolygon.length >= 3
+        ? inputPolygon
+        : null
+      : currentPolygon;
+
+  if (polygon && hasSelfIntersection(polygon)) {
+    throw new Error("Pentagon edges cross — auto-order or drag corners to untwist before saving.");
+  }
+
+  const currentShape = normalizeGeofenceShape(existingShape);
+  let shape: GeofenceShape;
+  if (inputShape !== undefined) {
+    shape = normalizeGeofenceShape(inputShape);
+  } else if (inputPolygon === null) {
+    shape = "Circle";
+  } else {
+    shape = currentShape;
+  }
+
+  if (shape === "Polygon" && (!polygon || polygon.length < 3)) {
+    throw new Error("Mark at least 3 corners before turning Pentagon geofencing ON.");
+  }
+
+  return {
+    shape,
+    polygon,
+    polygonJson: serializePolygonJson(polygon),
+  };
+}
+
 export async function createBranch(name: string, clocking?: ClockingConfigInput): Promise<number> {
   const db = await getDb();
   const trimmed = (name ?? "").trim();
   if (!trimmed) throw new Error("Branch name is required.");
   const method = normalizeClockingMethod(clocking?.clockingMethod);
-  const lat = coerceCoord(clocking?.latitude);
-  const lng = coerceCoord(clocking?.longitude);
-  const radius = coerceCoord(clocking?.geofenceRadiusMeters);
+  let lat = coerceCoord(clocking?.latitude);
+  let lng = coerceCoord(clocking?.longitude);
+  let radius = coerceCoord(clocking?.geofenceRadiusMeters);
+  const { shape, polygon, polygonJson } = resolvePolygonConfigUpdate({
+    inputShape: clocking?.geofenceShape,
+    inputPolygon: clocking?.geofencePolygon,
+  });
+  if (polygon && (lat === null || lng === null)) {
+    const centroid = polygonCentroid(polygon);
+    if (centroid) {
+      if (lat === null) lat = centroid.latitude;
+      if (lng === null) lng = centroid.longitude;
+    }
+  }
+  if (polygon && (radius === null || radius <= 0)) {
+    radius = Math.max(25, Math.ceil(polygonBoundingRadiusMeters(polygon)));
+  }
+
   const { lastId } = await run(
     db,
     `INSERT INTO Branches
-       (Branch_Name, Created_At, Clocking_Method, Latitude, Longitude, Geofence_Radius_Meters)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+       (Branch_Name, Created_At, Clocking_Method, Latitude, Longitude, Geofence_Radius_Meters,
+        Geofence_Shape, Geofence_Polygon_JSON)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     trimmed,
     Date.now(),
     method,
     lat,
     lng,
-    radius
+    radius,
+    shape,
+    polygonJson
   );
   if (clocking && (clocking.clockingMethod !== undefined || lat !== null || radius !== null)) {
     await exec(
@@ -1517,7 +1628,7 @@ export async function createBranch(name: string, clocking?: ClockingConfigInput)
   return lastId;
 }
 
-/** Set/clear a site's clocking method + geofence centre (Phase 15). */
+/** Set/clear a site's clocking method + geofence centre / polygon (Phase 15+). */
 export async function setBranchClocking(branchId: number, input: ClockingConfigInput): Promise<void> {
   const db = await getDb();
   const current = await queryOne<BranchRow>(db, "SELECT * FROM Branches WHERE Branch_ID = ?", branchId);
@@ -1526,21 +1637,43 @@ export async function setBranchClocking(branchId: number, input: ClockingConfigI
     input.clockingMethod !== undefined
       ? normalizeClockingMethod(input.clockingMethod)
       : normalizeClockingMethod(current.Clocking_Method);
-  const lat = input.latitude !== undefined ? coerceCoord(input.latitude) : current.Latitude;
-  const lng = input.longitude !== undefined ? coerceCoord(input.longitude) : current.Longitude;
-  const radius =
+  let lat = input.latitude !== undefined ? coerceCoord(input.latitude) : current.Latitude;
+  let lng = input.longitude !== undefined ? coerceCoord(input.longitude) : current.Longitude;
+  let radius =
     input.geofenceRadiusMeters !== undefined
       ? coerceCoord(input.geofenceRadiusMeters)
       : current.Geofence_Radius_Meters;
+
+  const { shape, polygon, polygonJson } = resolvePolygonConfigUpdate({
+    existingShape: current.Geofence_Shape,
+    existingPolygonRaw: current.Geofence_Polygon_JSON,
+    inputShape: input.geofenceShape,
+    inputPolygon: input.geofencePolygon,
+  });
+
+  if (polygon && (lat === null || lng === null)) {
+    const centroid = polygonCentroid(polygon);
+    if (centroid) {
+      if (lat === null) lat = centroid.latitude;
+      if (lng === null) lng = centroid.longitude;
+    }
+  }
+  if (polygon && (radius === null || radius <= 0)) {
+    radius = Math.max(25, Math.ceil(polygonBoundingRadiusMeters(polygon)));
+  }
+
   await exec(
     db,
     `UPDATE Branches
-        SET Clocking_Method = ?, Latitude = ?, Longitude = ?, Geofence_Radius_Meters = ?
+        SET Clocking_Method = ?, Latitude = ?, Longitude = ?, Geofence_Radius_Meters = ?,
+            Geofence_Shape = ?, Geofence_Polygon_JSON = ?
       WHERE Branch_ID = ?`,
     method,
     lat,
     lng,
     radius,
+    shape,
+    polygonJson,
     branchId
   );
   if (current.Branch_Name) {
@@ -2570,6 +2703,8 @@ export async function listFieldTracker(
     latitude: site.latitude,
     longitude: site.longitude,
     radiusMeters: site.radiusMeters,
+    geofenceShape: site.geofenceShape,
+    geofencePolygon: site.geofencePolygon,
     mobile: methodAllowsMobile(site.method),
     tracked: 0,
     clockedIn: 0,
@@ -2690,7 +2825,14 @@ export async function listFieldTracker(
     let containingDistance: number | null = null;
     for (const site of sites) {
       const distance = haversineMetersRounded(latitude, longitude, site.latitude, site.longitude);
-      if (distance <= site.radiusMeters) {
+      const usePolygon =
+        site.geofenceShape === "Polygon" &&
+        Array.isArray(site.geofencePolygon) &&
+        site.geofencePolygon.length >= 3;
+      const inside = usePolygon
+        ? isPointInPolygon(latitude, longitude, site.geofencePolygon!)
+        : distance <= site.radiusMeters;
+      if (inside) {
         if (!containing || distance < (containingDistance ?? Infinity)) {
           containing = site;
           containingDistance = distance;
@@ -3611,6 +3753,23 @@ export interface GeofenceLocation {
   latitude: number | null;
   longitude: number | null;
   radiusMeters: number | null;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: GeoVertex[] | null;
+}
+
+function effectiveBranchPolygon(
+  row: BranchRow,
+  globalEnabled: boolean
+): { shape: GeofenceShape; polygon: GeoVertex[] | null } {
+  if (!globalEnabled) return { shape: "Circle", polygon: null };
+  if (normalizeGeofenceShape(row.Geofence_Shape) !== "Polygon") {
+    return { shape: "Circle", polygon: null };
+  }
+  const poly = parsePolygonJson(row.Geofence_Polygon_JSON);
+  if (!poly || poly.length < 3 || hasSelfIntersection(poly)) {
+    return { shape: "Circle", polygon: null };
+  }
+  return { shape: "Polygon", polygon: poly };
 }
 
 /**
@@ -3639,21 +3798,39 @@ export async function resolveGeofenceLocation(opts: {
         latitude: t.Latitude,
         longitude: t.Longitude,
         radiusMeters: t.Geofence_Radius_Meters,
+        geofenceShape: "Circle",
+        geofencePolygon: null,
       };
     }
   }
 
   const branch = await branchByName(opts.branchName) ?? await branchByName(opts.employeeBranch);
   if (branch) {
+    const globalEnabled = await isPentagonGeofenceGloballyEnabled();
+    const { shape, polygon } = effectiveBranchPolygon(branch, globalEnabled);
+    let latitude = finiteOrNull(branch.Latitude);
+    let longitude = finiteOrNull(branch.Longitude);
+    let radiusMeters = finiteOrNull(branch.Geofence_Radius_Meters);
+    if (shape === "Polygon" && polygon) {
+      const centroid = polygonCentroid(polygon);
+      if (centroid) {
+        if (latitude === null) latitude = centroid.latitude;
+        if (longitude === null) longitude = centroid.longitude;
+      }
+      const bounding = Math.max(15, Math.ceil(polygonBoundingRadiusMeters(polygon)));
+      radiusMeters = Math.max(radiusMeters ?? 0, bounding);
+    }
     return {
       kind: "branch",
       id: branch.Branch_ID,
       label: branch.Branch_Name,
       branch: branch.Branch_Name,
       method: normalizeClockingMethod(branch.Clocking_Method),
-      latitude: branch.Latitude,
-      longitude: branch.Longitude,
-      radiusMeters: branch.Geofence_Radius_Meters,
+      latitude,
+      longitude,
+      radiusMeters,
+      geofenceShape: shape,
+      geofencePolygon: polygon,
     };
   }
 
@@ -3678,6 +3855,8 @@ export async function resolveGeofenceLocation(opts: {
         latitude: term.Latitude,
         longitude: term.Longitude,
         radiusMeters: term.Geofence_Radius_Meters,
+        geofenceShape: "Circle",
+        geofencePolygon: null,
       };
     }
   }
@@ -3704,13 +3883,15 @@ export interface MobileFence {
   latitude: number;
   longitude: number;
   radiusMeters: number;
+  geofenceShape: GeofenceShape;
+  geofencePolygon: GeoVertex[] | null;
 }
 
 /** A site plus how far a given fix sits from its centre. */
 export interface MobileFenceMatch {
   site: MobileFence;
   distanceMeters: number;
-  /** Inside the site's own configured radius. */
+  /** Inside the site's active fence (polygon or circle). */
   withinGeofence: boolean;
 }
 
@@ -3722,22 +3903,33 @@ function finiteOrNull(value: number | null): number | null {
 }
 
 /**
- * Every branch with a usable centre + radius, in branch order — whatever its
- * Clocking_Method. The mobile channel filters this down; the punch endpoint
- * also uses the full list to explain a refusal ("you are standing inside a
- * site that requires the fingerprint terminal").
+ * Every branch with a usable centre + radius (or active polygon), in branch
+ * order — whatever its Clocking_Method.
  */
 export async function listConfiguredBranches(): Promise<MobileFence[]> {
   const db = await getDb();
   const rows = await queryAll<BranchRow>(db, "SELECT * FROM Branches ORDER BY Branch_ID");
+  const globalEnabled = await isPentagonGeofenceGloballyEnabled();
   const out: MobileFence[] = [];
   const seenBranches = new Set<string>();
 
   for (const row of rows) {
     seenBranches.add(row.Branch_Name.toLowerCase());
-    const latitude = finiteOrNull(row.Latitude);
-    const longitude = finiteOrNull(row.Longitude);
-    const radiusMeters = finiteOrNull(row.Geofence_Radius_Meters);
+    const { shape, polygon } = effectiveBranchPolygon(row, globalEnabled);
+    let latitude = finiteOrNull(row.Latitude);
+    let longitude = finiteOrNull(row.Longitude);
+    let radiusMeters = finiteOrNull(row.Geofence_Radius_Meters);
+
+    if (shape === "Polygon" && polygon) {
+      const centroid = polygonCentroid(polygon);
+      if (centroid) {
+        if (latitude === null) latitude = centroid.latitude;
+        if (longitude === null) longitude = centroid.longitude;
+      }
+      const bounding = Math.max(15, Math.ceil(polygonBoundingRadiusMeters(polygon)));
+      radiusMeters = Math.max(radiusMeters ?? 0, bounding);
+    }
+
     if (latitude === null || longitude === null || radiusMeters === null) continue;
     if (radiusMeters <= 0) continue;
 
@@ -3748,6 +3940,8 @@ export async function listConfiguredBranches(): Promise<MobileFence[]> {
       latitude,
       longitude,
       radiusMeters,
+      geofenceShape: shape,
+      geofencePolygon: polygon,
     });
   }
 
@@ -3772,6 +3966,8 @@ export async function listConfiguredBranches(): Promise<MobileFence[]> {
       latitude,
       longitude,
       radiusMeters,
+      geofenceShape: "Circle",
+      geofencePolygon: null,
     });
     seenBranches.add(branchName.toLowerCase());
   }
@@ -3781,20 +3977,12 @@ export async function listConfiguredBranches(): Promise<MobileFence[]> {
 
 /**
  * Every site the mobile channel may use, in branch order.
- *
- * A site qualifies only when BOTH hold:
- *   1. its Clocking_Method permits mobile clocking (Geofence or Both), and
- *   2. it has a usable centre + radius.
- *
- * Biometric-only sites are excluded by design — they stay terminal-only, so
- * enabling "clock in anywhere" never silently opens a fingerprint-only plant
- * to GPS punches.
  */
 export async function listMobileFences(): Promise<MobileFence[]> {
   return (await listConfiguredBranches()).filter((fence) => methodAllowsMobile(fence.method));
 }
 
-/** Rank a set of sites by distance from the fix, nearest first, stable on ties. */
+/** Rank a set of sites by containment and distance from the fix, stable on ties. */
 function rankFences(
   sites: MobileFence[],
   latitude: number,
@@ -3802,30 +3990,50 @@ function rankFences(
 ): MobileFenceMatch[] {
   return sites
     .map((site) => {
-      const distanceMeters = haversineMetersRounded(
+      const centerDistance = haversineMetersRounded(
         latitude,
         longitude,
         site.latitude,
         site.longitude
       );
-      return { site, distanceMeters, withinGeofence: distanceMeters <= site.radiusMeters };
+      if (
+        site.geofenceShape === "Polygon" &&
+        Array.isArray(site.geofencePolygon) &&
+        site.geofencePolygon.length >= 3
+      ) {
+        const withinGeofence = isPointInPolygon(latitude, longitude, site.geofencePolygon);
+        const edgeDistance = Math.round(
+          distancePointToPolygonEdgeMeters(latitude, longitude, site.geofencePolygon).distanceMeters
+        );
+        return {
+          site,
+          distanceMeters: withinGeofence ? centerDistance : edgeDistance,
+          withinGeofence,
+        };
+      }
+      return {
+        site,
+        distanceMeters: centerDistance,
+        withinGeofence: centerDistance <= site.radiusMeters,
+      };
     })
-    .sort((a, b) => a.distanceMeters - b.distanceMeters || a.site.id - b.site.id);
+    .sort(
+      (a, b) =>
+        Number(b.withinGeofence) - Number(a.withinGeofence) ||
+        a.distanceMeters - b.distanceMeters ||
+        a.site.id - b.site.id
+    );
 }
 
 /**
- * Rank every mobile-capable site by how far the fix is from its centre,
- * nearest first. Ties fall back to branch order so the answer is stable
- * across calls — a flapping verdict would reset the dwell.
+ * Rank every mobile-capable site by containment + distance, nearest first.
  */
 export async function rankMobileFences(latitude: number, longitude: number): Promise<MobileFenceMatch[]> {
   return rankFences(await listMobileFences(), latitude, longitude);
 }
 
 /**
- * The site whose fence actually contains the fix, or null when the employee
- * is outside every registered site. Overlapping fences resolve to the nearest
- * centre.
+ * The site whose active fence actually contains the fix, or null.
  */
 export async function findMobileFenceAt(
   latitude: number,

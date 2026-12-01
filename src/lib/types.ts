@@ -43,6 +43,14 @@ export type BatchStatus = "Success" | "Failed";
  */
 export type ClockingMethod = "Biometric" | "Geofence" | "Both";
 
+/** Boundary geometry enforced for mobile geofencing on a site. */
+export type GeofenceShape = "Circle" | "Polygon";
+
+export interface GeofenceVertex {
+  latitude: number;
+  longitude: number;
+}
+
 /* ------------------------------------------------------------------ */
 /* Raw SQLite rows                                                     */
 /* ------------------------------------------------------------------ */
@@ -693,6 +701,10 @@ export interface BranchRow {
   Longitude: number | null;
   /** Accept radius around the centre, in metres. */
   Geofence_Radius_Meters: number | null;
+  /** Active boundary geometry: 'Circle' (default) or 'Polygon' (corner-pin pentagon). */
+  Geofence_Shape?: GeofenceShape | null;
+  /** JSON array of corner vertices when corners have been configured. */
+  Geofence_Polygon_JSON?: string | null;
 }
 
 /** Branch wired for the Settings tab — includes usage counts. */
@@ -707,10 +719,13 @@ export interface BranchDto {
   latitude: number | null;
   longitude: number | null;
   geofenceRadiusMeters: number | null;
+  geofenceShape: GeofenceShape;
+  geofencePolygon: GeofenceVertex[] | null;
 }
 
 export interface BranchesResponse {
   branches: BranchDto[];
+  pentagonEnabled: boolean;
   generatedAt: number;
 }
 
@@ -1078,6 +1093,8 @@ export interface GeoPunchGeo {
   /** Nearest registered site when the fix was outside all of them. */
   nearestBranch: string | null;
   nearestDistanceMeters: number | null;
+  geofenceShape?: GeofenceShape;
+  edgeDistanceMeters?: number | null;
 }
 
 /**
@@ -1107,6 +1124,8 @@ export interface GeoFenceSite {
   latitude: number;
   longitude: number;
   radiusMeters: number;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: GeofenceVertex[] | null;
 }
 
 /**
@@ -1145,6 +1164,8 @@ export interface MobileLoginResponse {
     latitude: number | null;
     longitude: number | null;
     radiusMeters: number | null;
+    geofenceShape?: GeofenceShape;
+    geofencePolygon?: GeofenceVertex[] | null;
   } | null;
   /**
    * Every site that may accept this phone's punch: mobile-capable AND
@@ -1249,6 +1270,8 @@ export interface MapOverviewSite {
   latitude: number;
   longitude: number;
   radiusMeters: number;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: GeofenceVertex[] | null;
   /** False for biometric-only sites (shown, but not usable for a mobile punch). */
   mobile: boolean;
 }
@@ -1299,6 +1322,8 @@ export interface FieldTrackerSite {
   latitude: number;
   longitude: number;
   radiusMeters: number;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: GeofenceVertex[] | null;
   /** False for biometric-only sites (drawn, but phones cannot punch there). */
   mobile: boolean;
   /** Tracked devices currently inside this fence. */

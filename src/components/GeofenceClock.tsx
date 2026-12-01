@@ -20,9 +20,10 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import MapCanvas, { type MapCircle, type MapMarker } from "./MapCanvas";
+import MapCanvas, { type MapCircle, type MapMarker, type MapPolygon } from "./MapCanvas";
 import { haversineMetersRounded } from "@/lib/geofence";
 import { zoomForRadius } from "@/lib/maps";
+import { evaluatePolygonFence } from "@/lib/polygon-geofence";
 import type { GeoFenceSite, GeoPunchReason, GeoPunchResponse, PunchDirection } from "@/lib/types";
 import { IconCheck } from "./icons";
 
@@ -69,12 +70,35 @@ function geoErrorMessage(err: GeolocationPositionError): string {
   }
 }
 
-/** Nearest mobile site to a fix (client-side, DISPLAY ONLY). */
-function nearestSite(sites: GeoFenceSite[], fix: Fix): { site: GeoFenceSite; distance: number } | null {
-  let best: { site: GeoFenceSite; distance: number } | null = null;
+/** Nearest/containing mobile site to a fix (client-side, DISPLAY ONLY). */
+function nearestSite(
+  sites: GeoFenceSite[],
+  fix: Fix
+): { site: GeoFenceSite; distance: number; inside: boolean; isPolygon: boolean } | null {
+  let best: { site: GeoFenceSite; distance: number; inside: boolean; isPolygon: boolean } | null = null;
   for (const site of sites) {
-    const distance = haversineMetersRounded(fix.latitude, fix.longitude, site.latitude, site.longitude);
-    if (!best || distance < best.distance) best = { site, distance };
+    const centerDist = haversineMetersRounded(fix.latitude, fix.longitude, site.latitude, site.longitude);
+    const isPolygon =
+      site.geofenceShape === "Polygon" &&
+      Array.isArray(site.geofencePolygon) &&
+      site.geofencePolygon.length >= 3;
+    const polyEval = isPolygon
+      ? evaluatePolygonFence(fix.latitude, fix.longitude, site.geofencePolygon!)
+      : null;
+    const inside = polyEval ? polyEval.inside : centerDist <= site.radiusMeters;
+    const distance = polyEval
+      ? inside
+        ? centerDist
+        : Math.round(polyEval.nearestEdgeMeters)
+      : centerDist;
+
+    if (
+      !best ||
+      (inside && !best.inside) ||
+      (inside === best.inside && distance < best.distance)
+    ) {
+      best = { site, distance, inside, isPolygon };
+    }
   }
   return best;
 }
@@ -171,14 +195,23 @@ export default function GeofenceClock({
 
   const markers: MapMarker[] = [];
   const circles: MapCircle[] = [];
+  const polygons: MapPolygon[] = [];
   if (fix && near) {
-    circles.push({
-      id: `fence-${near.site.id}`,
-      latitude: near.site.latitude,
-      longitude: near.site.longitude,
-      radiusMeters: near.site.radiusMeters,
-      tone: "neon",
-    });
+    if (near.isPolygon && near.site.geofencePolygon && near.site.geofencePolygon.length >= 3) {
+      polygons.push({
+        id: `fence-${near.site.id}`,
+        points: near.site.geofencePolygon,
+        tone: "neon",
+      });
+    } else {
+      circles.push({
+        id: `fence-${near.site.id}`,
+        latitude: near.site.latitude,
+        longitude: near.site.longitude,
+        radiusMeters: near.site.radiusMeters,
+        tone: "neon",
+      });
+    }
     markers.push({
       id: `site-${near.site.id}`,
       latitude: near.site.latitude,
@@ -246,7 +279,17 @@ export default function GeofenceClock({
                 <Stat
                   label="Distance"
                   value={near ? `${near.distance} m` : "—"}
-                  hint={near ? (near.distance <= near.site.radiusMeters ? "inside the fence" : `fence is ${near.site.radiusMeters} m`) : undefined}
+                  hint={
+                    near
+                      ? near.isPolygon
+                        ? near.inside
+                          ? "inside pentagon"
+                          : `${near.distance} m outside wall`
+                        : near.inside
+                          ? "inside the fence"
+                          : `fence is ${near.site.radiusMeters} m`
+                      : undefined
+                  }
                 />
                 <Stat label="GPS accuracy" value={`± ${fix.accuracy} m`} />
               </div>
@@ -259,6 +302,7 @@ export default function GeofenceClock({
                 fit={false}
                 markers={markers}
                 circles={circles}
+                polygons={polygons}
                 interactive
                 height={280}
                 ariaLabel="Your position relative to the nearest registered site"

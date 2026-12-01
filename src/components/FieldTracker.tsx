@@ -30,7 +30,7 @@ import { clockingMethodShort } from "@/lib/geofence";
 import { formatPunchTime } from "@/lib/format";
 import { usePoll } from "@/lib/use-poll";
 import FieldTrackerDirectory from "./FieldTrackerDirectory";
-import MapCanvas, { type MapCircle, type MapMarker } from "./MapCanvas";
+import MapCanvas, { type MapCircle, type MapMarker, type MapPolygon } from "./MapCanvas";
 import { IconLocate, IconSearch } from "./icons";
 
 const POLL_MS = 10_000;
@@ -100,13 +100,27 @@ export default function FieldTracker() {
 
   const circles: MapCircle[] = useMemo(
     () =>
-      sites.map((site) => ({
-        id: `site-${site.id}`,
-        latitude: site.latitude,
-        longitude: site.longitude,
-        radiusMeters: site.radiusMeters,
-        tone: site.mobile ? "neon" : "muted",
-      })),
+      sites
+        .filter((site) => site.geofenceShape !== "Polygon" || !site.geofencePolygon?.length)
+        .map((site) => ({
+          id: `site-${site.id}`,
+          latitude: site.latitude,
+          longitude: site.longitude,
+          radiusMeters: site.radiusMeters,
+          tone: site.mobile ? "neon" : "muted",
+        })),
+    [sites]
+  );
+
+  const polygons: MapPolygon[] = useMemo(
+    () =>
+      sites
+        .filter((site) => site.geofenceShape === "Polygon" && (site.geofencePolygon?.length ?? 0) >= 3)
+        .map((site) => ({
+          id: `site-${site.id}`,
+          points: site.geofencePolygon!,
+          tone: site.mobile ? "neon" : "muted",
+        })),
     [sites]
   );
 
@@ -341,10 +355,12 @@ export default function FieldTracker() {
             <MapCanvas
               center={center}
               circles={circles}
+              polygons={polygons}
               markers={markers}
               focus={focus}
               onMarkerClick={onMarkerClick}
               onCircleClick={onCircleClick}
+              onPolygonClick={onCircleClick}
               height="min(62vh, 560px)"
               className="rounded-none border-0"
               ariaLabel="Live tracked phone locations"

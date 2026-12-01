@@ -52,7 +52,7 @@ import {
   formatCoordinate,
   type ClockingFieldsValue,
 } from "./ClockingMethodFields";
-import PentagonGeofenceDemo, { usePentagonDrafts } from "./PentagonGeofenceDemo";
+import PentagonGeofenceDemo from "./PentagonGeofenceDemo";
 
 const INPUT =
   "w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-sm text-ink outline-none transition placeholder:text-muted/60 focus:border-neon/50 focus:bg-white/[0.06]";
@@ -126,27 +126,38 @@ export function BranchesTab() {
   const [newName, setNewName] = useState("");
   const [newClocking, setNewClocking] = useState<ClockingFieldsValue>(() => emptyClockingFields());
   const [adding, setAdding] = useState(false);
-  const [demoOpen, setDemoOpen] = useState(false);
-  const [demoBranchId, setDemoBranchId] = useState<number | null>(null);
-  const demoRef = useRef<HTMLDivElement | null>(null);
-  const pentagonDrafts = usePentagonDrafts();
+  const [pentagonEnabled, setPentagonEnabled] = useState(true);
+  const [globalBusy, setGlobalBusy] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorBranchId, setEditorBranchId] = useState<number | null>(null);
+  const editorRef = useRef<HTMLDivElement | null>(null);
 
-  function openPentagonLab(branchId?: number) {
-    if (branchId !== undefined) setDemoBranchId(branchId);
-    setDemoOpen(true);
+  function openPentagonEditor(branchId?: number) {
+    if (branchId !== undefined) setEditorBranchId(branchId);
+    setEditorOpen(true);
     requestAnimationFrame(() => {
-      demoRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      editorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
   }
 
-  const draftCount = branches.filter((b) => Boolean(pentagonDrafts[String(b.id)]?.vertices.length)).length;
+  const livePentagonCount = branches.filter(
+    (b) => b.geofenceShape === "Polygon" && (b.geofencePolygon?.length ?? 0) >= 3
+  ).length;
 
   const load = useCallback(async () => {
     try {
       const res = await fetch("/api/settings/branches", { cache: "no-store" });
       const json = (await res.json()) as BranchesResponse;
-      if (res.ok && json.branches) setBranches(json.branches);
-      else setError(json && "error" in json ? String((json as { error?: string }).error ?? "") : "Could not load branches.");
+      if (res.ok && json.branches) {
+        setBranches(json.branches);
+        if (typeof json.pentagonEnabled === "boolean") {
+          setPentagonEnabled(json.pentagonEnabled);
+        }
+      } else {
+        setError(
+          json && "error" in json ? String((json as { error?: string }).error ?? "") : "Could not load branches."
+        );
+      }
     } catch {
       setError("Could not reach the branch list.");
     } finally {
@@ -157,6 +168,35 @@ export function BranchesTab() {
   useEffect(() => {
     queueMicrotask(() => void load());
   }, [load]);
+
+  async function toggleGlobalPentagon() {
+    if (globalBusy) return;
+    const next = !pentagonEnabled;
+    setGlobalBusy(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/settings/branches", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pentagonEnabled: next }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        pentagonEnabled?: boolean;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.ok) {
+        setError(json?.error ?? "Could not toggle global Pentagon geofencing.");
+        return;
+      }
+      setPentagonEnabled(typeof json.pentagonEnabled === "boolean" ? json.pentagonEnabled : next);
+      await load();
+    } catch {
+      setError("Could not toggle global Pentagon geofencing.");
+    } finally {
+      setGlobalBusy(false);
+    }
+  }
 
   async function addBranch() {
     const name = newName.trim();
@@ -189,48 +229,93 @@ export function BranchesTab() {
       title="Branches"
       subtitle="The global site list — Employees & Terminals select branches from here. Each site can opt into hands-free geofenced mobile clocking."
     >
-      {/* Pentagon corner-pin demo launcher (sandbox — zero live impact) */}
+      {/* Pentagon Corner-Pin Control & Global Master Switch ------------ */}
       <div
-        ref={demoRef}
-        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/25 bg-warn/[0.05] px-4 py-3"
+        ref={editorRef}
+        className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 ${
+          pentagonEnabled
+            ? "border-neon/30 bg-neon/[0.05]"
+            : "border-warn/30 bg-warn/[0.05]"
+        }`}
       >
         <div className="space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="chip chip--warn">Demo Preview</span>
+            <span className={`chip ${pentagonEnabled ? "chip--neon" : "chip--warn"}`}>
+              {pentagonEnabled ? "Pentagon Master ON" : "Master Switch OFF"}
+            </span>
             <p className="text-xs font-semibold text-ink">
-              Pentagon Geofence Lab (Corner-Pin Boundary Builder)
+              Pentagon Corner-Pin Geofencing
             </p>
-            {draftCount > 0 ? (
-              <span className="font-mono text-[10px] text-neon">
-                · {draftCount} draft{draftCount === 1 ? "" : "s"} saved locally
-              </span>
-            ) : null}
+            <span className="font-mono text-[10px] text-muted">
+              · {livePentagonCount}/{branches.length} branch{branches.length === 1 ? "" : "es"} live
+            </span>
           </div>
           <p className="text-[11px] text-muted">
-            Test marking 4–8 exact branch corners (5-corner pentagon default) instead of circular radii.
-            Does not alter live mobile clocking.
+            {pentagonEnabled
+              ? "Branches switched ON enforce their saved 4–8 corner boundary for live mobile & web clocking; all others use circular radius."
+              : "Master switch is OFF — every branch temporarily falls back to its circular radius while your saved corners remain intact."}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => (demoOpen ? setDemoOpen(false) : openPentagonLab())}
-          className={`inline-flex flex-none items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[10px] font-bold tracking-[0.14em] uppercase transition ${
-            demoOpen
-              ? "border-white/15 bg-white/[0.06] text-ink hover:border-white/30"
-              : "border-warn/50 bg-warn/15 text-warn hover:bg-warn/25"
-          }`}
-        >
-          <IconMap className="h-3.5 w-3.5" />
-          {demoOpen ? "Hide Pentagon Lab" : "Open Pentagon Lab (Demo)"}
-        </button>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-black/30 px-2.5 py-1">
+            <span className="text-[10px] font-bold tracking-[0.12em] text-muted uppercase">
+              Master
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={pentagonEnabled}
+              aria-label="Global Pentagon Geofencing Master Switch"
+              disabled={globalBusy}
+              onClick={() => void toggleGlobalPentagon()}
+              className={`relative h-5 w-9 flex-none rounded-full border transition-colors disabled:opacity-50 ${
+                pentagonEnabled
+                  ? "border-neon/60 bg-neon/25"
+                  : "border-white/15 bg-white/[0.06]"
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 h-3.5 w-3.5 rounded-full transition-all ${
+                  pentagonEnabled
+                    ? "left-[19px] bg-neon shadow-[0_0_8px_rgba(0,230,118,0.65)]"
+                    : "left-0.5 bg-muted"
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+            <span
+              className={`font-mono text-[10px] font-bold ${
+                pentagonEnabled ? "text-neon" : "text-warn"
+              }`}
+            >
+              {pentagonEnabled ? "ON" : "OFF"}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => (editorOpen ? setEditorOpen(false) : openPentagonEditor())}
+            className={`inline-flex flex-none items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[10px] font-bold tracking-[0.14em] uppercase transition ${
+              editorOpen
+                ? "border-white/15 bg-white/[0.06] text-ink hover:border-white/30"
+                : "border-neon/45 bg-neon/10 text-neon hover:bg-neon/20"
+            }`}
+          >
+            <IconMap className="h-3.5 w-3.5" />
+            {editorOpen ? "Hide Pentagon Editor" : "Open Pentagon Editor"}
+          </button>
+        </div>
       </div>
 
-      {demoOpen ? (
+      {editorOpen ? (
         <PentagonGeofenceDemo
           branches={branches}
-          selectedBranchId={demoBranchId}
-          onSelectBranchId={setDemoBranchId}
-          onClose={() => setDemoOpen(false)}
+          selectedBranchId={editorBranchId}
+          onSelectBranchId={setEditorBranchId}
+          pentagonEnabled={pentagonEnabled}
+          onSaved={load}
+          onClose={() => setEditorOpen(false)}
         />
       ) : null}
 
@@ -284,9 +369,9 @@ export function BranchesTab() {
             <BranchRow
               key={b.id}
               branch={b}
-              draftCornerCount={pentagonDrafts[String(b.id)]?.vertices.length ?? 0}
-              isDemoTarget={demoOpen && demoBranchId === b.id}
-              onOpenPentagonDemo={() => openPentagonLab(b.id)}
+              pentagonEnabled={pentagonEnabled}
+              isEditorTarget={editorOpen && editorBranchId === b.id}
+              onOpenPentagonEditor={() => openPentagonEditor(b.id)}
               onChanged={load}
             />
           ))}
@@ -296,18 +381,18 @@ export function BranchesTab() {
   );
 }
 
-/** One branch row: identity + headcounts + inline rename / clocking / delete. */
+/** One branch row: identity + headcounts + inline rename / clocking / pentagon / delete. */
 function BranchRow({
   branch,
-  draftCornerCount = 0,
-  isDemoTarget = false,
-  onOpenPentagonDemo,
+  pentagonEnabled,
+  isEditorTarget = false,
+  onOpenPentagonEditor,
   onChanged,
 }: {
   branch: BranchDto;
-  draftCornerCount?: number;
-  isDemoTarget?: boolean;
-  onOpenPentagonDemo?: () => void;
+  pentagonEnabled: boolean;
+  isEditorTarget?: boolean;
+  onOpenPentagonEditor?: () => void;
   onChanged: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
@@ -391,6 +476,35 @@ function BranchRow({
     }
   }
 
+  async function toggleBranchPentagon() {
+    if (busy) return;
+    const isCurrentlyOn = branch.geofenceShape === "Polygon";
+    const savedCorners = branch.geofencePolygon?.length ?? 0;
+    if (!isCurrentlyOn && savedCorners < 3) {
+      onOpenPentagonEditor?.();
+      return;
+    }
+    setBusy(true);
+    setRowError(null);
+    try {
+      const res = await fetch(`/api/settings/branches/${branch.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ geofenceShape: isCurrentlyOn ? "Circle" : "Polygon" }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || !json?.ok) {
+        setRowError(json?.error ?? "Could not update Pentagon toggle.");
+        return;
+      }
+      onChanged();
+    } catch {
+      setRowError("Could not update Pentagon toggle.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function remove() {
     if (busy) return;
     setBusy(true);
@@ -411,6 +525,8 @@ function BranchRow({
   }
 
   const geofenced = branch.clockingMethod !== "Biometric";
+  const savedCorners = branch.geofencePolygon?.length ?? 0;
+  const isPolygonOn = branch.geofenceShape === "Polygon";
 
   return (
     <li className="bg-white/[0.02] px-4 py-3">
@@ -422,10 +538,12 @@ function BranchRow({
               method={branch.clockingMethod}
               radiusMeters={branch.geofenceRadiusMeters}
             />
-            {draftCornerCount > 0 ? (
-              <span className="chip chip--warn">
-                {draftCornerCount}-corner demo
+            {isPolygonOn ? (
+              <span className={`chip ${pentagonEnabled ? "chip--neon" : "chip--warn"}`}>
+                {pentagonEnabled ? `Pentagon · ${savedCorners}c` : `Pentagon Paused · ${savedCorners}c`}
               </span>
+            ) : savedCorners >= 3 ? (
+              <span className="chip chip--muted">{savedCorners} corners saved</span>
             ) : null}
           </div>
           <p className="mt-0.5 text-[11px] text-muted">
@@ -442,7 +560,7 @@ function BranchRow({
             ) : null}
           </p>
         </div>
-        <div className="flex flex-none items-center gap-2">
+        <div className="flex flex-none flex-wrap items-center gap-2">
           {renaming ? (
             <button
               type="button"
@@ -469,17 +587,36 @@ function BranchRow({
           >
             Clocking
           </button>
-          {onOpenPentagonDemo ? (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={isPolygonOn}
+            aria-label={`Toggle Pentagon geofence for ${branch.name}`}
+            disabled={busy}
+            onClick={() => void toggleBranchPentagon()}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[10px] font-bold tracking-[0.12em] uppercase transition disabled:opacity-50 ${
+              isPolygonOn
+                ? "border-neon/50 bg-neon/15 text-neon hover:bg-neon/25"
+                : "border-white/10 bg-white/[0.04] text-muted hover:border-neon/40 hover:text-neon"
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${isPolygonOn ? "bg-neon shadow-[0_0_6px_rgba(0,230,118,0.8)]" : "bg-muted/60"}`}
+              aria-hidden="true"
+            />
+            {isPolygonOn ? "Pentagon ON" : "Pentagon OFF"}
+          </button>
+          {onOpenPentagonEditor ? (
             <button
               type="button"
               className={`rounded-lg border px-2.5 py-1 text-[10px] font-bold tracking-[0.14em] uppercase transition ${
-                isDemoTarget
-                  ? "border-warn/50 bg-warn/15 text-warn"
-                  : "border-white/10 bg-white/[0.04] text-muted hover:border-warn/40 hover:text-warn"
+                isEditorTarget
+                  ? "border-neon/50 bg-neon/15 text-neon"
+                  : "border-white/10 bg-white/[0.04] text-muted hover:border-neon/40 hover:text-neon"
               }`}
-              onClick={onOpenPentagonDemo}
+              onClick={onOpenPentagonEditor}
             >
-              Try Pentagon
+              Corners
             </button>
           ) : null}
           <ConfirmDelete label="remove" onConfirm={() => void remove()} busy={busy} />

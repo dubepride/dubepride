@@ -13,6 +13,13 @@
 /** How a site accepts clock-ins — mirrors the bridge's ClockingMethod. */
 export type ClockingMethod = "Biometric" | "Geofence" | "Both";
 
+export type GeofenceShape = "Circle" | "Polygon";
+
+export interface GeofenceVertex {
+  latitude: number;
+  longitude: number;
+}
+
 /** Machine-readable punch outcome — the app switches on this, never on prose. */
 export type GeoPunchReason =
   | "CLOCKED_IN"
@@ -39,6 +46,8 @@ export interface GeofenceConfig {
   latitude: number | null;
   longitude: number | null;
   radiusMeters: number | null;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: GeofenceVertex[] | null;
 }
 
 /**
@@ -52,6 +61,8 @@ export interface GeoFenceSite {
   latitude: number;
   longitude: number;
   radiusMeters: number;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: GeofenceVertex[] | null;
 }
 
 export interface MobileEmployee {

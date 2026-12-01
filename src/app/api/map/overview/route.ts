@@ -81,6 +81,8 @@ export async function GET(request: NextRequest): Promise<Response> {
     latitude: fence.latitude,
     longitude: fence.longitude,
     radiusMeters: fence.radiusMeters,
+    geofenceShape: fence.geofenceShape,
+    geofencePolygon: fence.geofencePolygon,
     mobile: mobileMethod(fence.method),
   }));
 

@@ -7,6 +7,7 @@ import {
   haversineMeters,
   haversineMetersRounded,
   normalizeClockingMethod,
+  normalizeGeofenceShape,
   methodAllowsMobile,
   methodUsesTerminal,
   clockingMethodShort,
@@ -115,4 +116,42 @@ test("validateClockingConfig enforces ranges", () => {
   assert.ok(
     validateClockingConfig({ latitude: 1, longitude: 1, geofenceRadiusMeters: 0 })?.includes("radius")
   );
+});
+
+test("normalizeGeofenceShape and polygon config parsing/validation behave safely", () => {
+  assert.equal(normalizeGeofenceShape("polygon"), "Polygon");
+  assert.equal(normalizeGeofenceShape("Pentagon"), "Polygon");
+  assert.equal(normalizeGeofenceShape("circle"), "Circle");
+  assert.equal(normalizeGeofenceShape("unexpected"), "Circle");
+
+  const validPentagon = [
+    { latitude: -20.1851, longitude: 28.55356 },
+    { latitude: -20.1853, longitude: 28.5540 },
+    { latitude: -20.1856, longitude: 28.55385 },
+    { latitude: -20.1856, longitude: 28.55327 },
+    { latitude: -20.1853, longitude: 28.55312 },
+  ];
+
+  const parsed = readClockingConfig({
+    geofenceShape: "polygon",
+    geofencePolygon: validPentagon,
+  });
+  assert.equal(parsed.geofenceShape, "Polygon");
+  assert.equal(parsed.geofencePolygon?.length, 5);
+  assert.equal(hasClockingConfig(parsed), true);
+  assert.equal(validateClockingConfig(parsed), null);
+
+  // Turning Polygon ON with null/cleared corners is rejected.
+  assert.ok(
+    validateClockingConfig({ geofenceShape: "Polygon", geofencePolygon: null })?.includes("3 corners")
+  );
+
+  // Fewer than 3 corners is rejected.
+  assert.ok(
+    validateClockingConfig({ geofencePolygon: validPentagon.slice(0, 2) })?.includes("between 3 and 8")
+  );
+
+  // Self-intersecting bowtie order is rejected.
+  const bowtie = [validPentagon[0], validPentagon[2], validPentagon[1], validPentagon[3], validPentagon[4]];
+  assert.ok(validateClockingConfig({ geofencePolygon: bowtie })?.includes("crossing edges"));
 });

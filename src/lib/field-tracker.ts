@@ -13,7 +13,8 @@
  *  this module stays runtime-dependency-free and directly testable).
  */
 
-import type { FieldTrackerDevice, FieldTrackerStatus } from "./types";
+import { isPointInPolygon, type GeoVertex } from "./polygon-geofence.ts";
+import type { FieldTrackerDevice, FieldTrackerStatus, GeofenceShape } from "./types";
 
 const EARTH_RADIUS_M = 6_371_008.8;
 const toRadians = (deg: number): number => (deg * Math.PI) / 180;
@@ -44,6 +45,8 @@ export interface FenceLike {
   latitude: number;
   longitude: number;
   radiusMeters: number;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: readonly GeoVertex[] | null;
 }
 
 export interface FenceMatch<T extends FenceLike> {
@@ -52,8 +55,8 @@ export interface FenceMatch<T extends FenceLike> {
 }
 
 /**
- * The fence whose radius contains the fix, or null. Overlapping fences resolve
- * to the nearest centre (mirrors the server's rule).
+ * The fence whose active boundary (Polygon or Circle) contains the fix, or null.
+ * Overlapping containing fences resolve to the nearest centre (mirrors the server).
  */
 export function findContainingFence<T extends FenceLike>(
   sites: readonly T[],
@@ -68,7 +71,14 @@ export function findContainingFence<T extends FenceLike>(
       site.latitude,
       site.longitude
     );
-    if (distanceMeters > site.radiusMeters) continue;
+    const usePolygon =
+      site.geofenceShape === "Polygon" &&
+      Array.isArray(site.geofencePolygon) &&
+      site.geofencePolygon.length >= 3;
+    const inside = usePolygon
+      ? isPointInPolygon(latitude, longitude, site.geofencePolygon!)
+      : distanceMeters <= site.radiusMeters;
+    if (!inside) continue;
     if (!best || distanceMeters < best.distanceMeters) best = { site, distanceMeters };
   }
   return best;

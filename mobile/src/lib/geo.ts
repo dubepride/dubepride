@@ -9,7 +9,7 @@
  *  web app produces the exact same inside/outside boundary on the mobile app.
  */
 
-import type { GeofenceConfig, GeoFenceSite } from "./types";
+import type { GeofenceConfig, GeoFenceSite, GeofenceShape, GeofenceVertex } from "./types";
 
 /* ------------------------------------------------------------------ */
 /* Task names                                                          */
@@ -47,6 +47,7 @@ export const MIN_ANDROID_REGION_RADIUS_M = 100;
 /* ------------------------------------------------------------------ */
 
 const EARTH_RADIUS_M = 6_371_008.8;
+const METRES_PER_DEG_LAT = 111_320;
 const toRad = (deg: number): number => (deg * Math.PI) / 180;
 
 /**
@@ -70,15 +71,129 @@ export function haversineMeters(
 const isFiniteNumber = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
 
+function isValidPolygonVertex(v: unknown): v is GeofenceVertex {
+  if (!v || typeof v !== "object") return false;
+  const pt = v as { latitude?: unknown; longitude?: unknown };
+  return (
+    isFiniteNumber(pt.latitude) &&
+    isFiniteNumber(pt.longitude) &&
+    pt.latitude >= -90 &&
+    pt.latitude <= 90 &&
+    pt.longitude >= -180 &&
+    pt.longitude <= 180
+  );
+}
+
+function hasValidPolygon(config: FenceLike | null | undefined): config is FenceLike & {
+  geofencePolygon: readonly GeofenceVertex[];
+} {
+  return Boolean(
+    config &&
+      config.geofenceShape === "Polygon" &&
+      Array.isArray(config.geofencePolygon) &&
+      config.geofencePolygon.length >= 3 &&
+      config.geofencePolygon.every(isValidPolygonVertex)
+  );
+}
+
+function metresPerDegLngAt(latitude: number): number {
+  return METRES_PER_DEG_LAT * Math.max(0.05, Math.cos(toRad(latitude)));
+}
+
+function polygonMeanCentroid(vertices: readonly GeofenceVertex[]): GeofenceVertex | null {
+  if (vertices.length === 0) return null;
+  let latSum = 0;
+  let lngSum = 0;
+  for (const v of vertices) {
+    latSum += v.latitude;
+    lngSum += v.longitude;
+  }
+  return { latitude: latSum / vertices.length, longitude: lngSum / vertices.length };
+}
+
+/** Distance in metres from a GPS fix to the nearest closed polygon wall edge. */
+export function distanceToPolygonEdgeMeters(
+  latitude: number,
+  longitude: number,
+  vertices: readonly GeofenceVertex[]
+): number {
+  const mean = polygonMeanCentroid(vertices);
+  if (!mean || vertices.length < 2 || !isFiniteNumber(latitude) || !isFiniteNumber(longitude)) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const mPerDegLng = metresPerDegLngAt(mean.latitude);
+  const toXY = (pt: GeofenceVertex) => ({
+    x: (pt.longitude - mean.longitude) * mPerDegLng,
+    y: (pt.latitude - mean.latitude) * METRES_PER_DEG_LAT,
+  });
+  const target = toXY({ latitude, longitude });
+  const pts = vertices.map(toXY);
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    const t = lenSq <= 1e-9 ? 0 : Math.max(0, Math.min(1, ((target.x - a.x) * dx + (target.y - a.y) * dy) / lenSq));
+    const dist = Math.hypot(target.x - (a.x + t * dx), target.y - (a.y + t * dy));
+    if (dist < bestDist) bestDist = dist;
+  }
+  return bestDist;
+}
+
+/** Ray-casting polygon containment matching src/lib/polygon-geofence.ts. */
+export function isPointInPolygon(
+  latitude: number,
+  longitude: number,
+  vertices: readonly GeofenceVertex[],
+  boundaryToleranceMeters = 0.05
+): boolean {
+  if (
+    vertices.length < 3 ||
+    !isFiniteNumber(latitude) ||
+    !isFiniteNumber(longitude) ||
+    !vertices.every(isValidPolygonVertex)
+  ) {
+    return false;
+  }
+  if (distanceToPolygonEdgeMeters(latitude, longitude, vertices) <= boundaryToleranceMeters) {
+    return true;
+  }
+  const mean = polygonMeanCentroid(vertices)!;
+  const mPerDegLng = metresPerDegLngAt(mean.latitude);
+  const toXY = (pt: GeofenceVertex) => ({
+    x: (pt.longitude - mean.longitude) * mPerDegLng,
+    y: (pt.latitude - mean.latitude) * METRES_PER_DEG_LAT,
+  });
+  const target = toXY({ latitude, longitude });
+  const pts = vertices.map(toXY);
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i].x;
+    const yi = pts[i].y;
+    const xj = pts[j].x;
+    const yj = pts[j].y;
+    const intersects =
+      (yi > target.y) !== (yj > target.y) &&
+      target.x < ((xj - xi) * (target.y - yi)) / (yj - yi) + xi;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
 export interface FenceLike {
   latitude: number | null;
   longitude: number | null;
   radiusMeters: number | null;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: readonly GeofenceVertex[] | null;
 }
 
-/** True when the site has a usable centre and radius. */
+/** True when the site has a usable polygon or circular centre + radius. */
 export function hasFence(config: FenceLike | null | undefined): boolean {
   if (!config) return false;
+  if (hasValidPolygon(config)) return true;
   return (
     isFiniteNumber(config.latitude) &&
     isFiniteNumber(config.longitude) &&
@@ -93,20 +208,27 @@ export function distanceToCentre(
   latitude: number,
   longitude: number
 ): number | null {
-  if (!hasFence(config) || !isFiniteNumber(latitude) || !isFiniteNumber(longitude)) {
+  if (!config || !isFiniteNumber(latitude) || !isFiniteNumber(longitude)) {
     return null;
   }
-  return haversineMeters(
-    latitude,
-    longitude,
-    Number(config!.latitude),
-    Number(config!.longitude)
-  );
+  if (isFiniteNumber(config.latitude) && isFiniteNumber(config.longitude)) {
+    return haversineMeters(
+      latitude,
+      longitude,
+      Number(config.latitude),
+      Number(config.longitude)
+    );
+  }
+  if (hasValidPolygon(config)) {
+    const mean = polygonMeanCentroid(config.geofencePolygon);
+    return mean ? haversineMeters(latitude, longitude, mean.latitude, mean.longitude) : null;
+  }
+  return null;
 }
 
 /**
- * Inside-or-not verdict matching the server's `haversineMetersRounded <= radiusMeters`
- * to the exact metre.
+ * Inside-or-not verdict matching the server (`src/lib/geo-punch.ts`)
+ * for both Polygon (corner-pin pentagon) and Circle geofences.
  */
 export function isInsideFence(
   config: FenceLike | null | undefined,
@@ -114,9 +236,14 @@ export function isInsideFence(
   longitude: number,
   _accuracyMeters?: number | null
 ): boolean {
+  if (!config || !isFiniteNumber(latitude) || !isFiniteNumber(longitude)) return false;
+  if (hasValidPolygon(config)) {
+    return isPointInPolygon(latitude, longitude, config.geofencePolygon);
+  }
+  if (!hasFence(config)) return false;
   const distance = distanceToCentre(config, latitude, longitude);
   if (distance === null) return false;
-  return Math.round(distance) <= Number(config!.radiusMeters);
+  return Math.round(distance) <= Number(config.radiusMeters);
 }
 
 export function regionRadiusMeters(config: FenceLike): number {
@@ -139,9 +266,8 @@ function isUsableSite(site: GeoFenceSite | null | undefined): site is GeoFenceSi
 }
 
 /**
- * Rank every site nearest-first for a fix. Uses rounded distance in metres
- * (`Math.round(distanceMeters) <= site.radiusMeters`) so client and server
- * agree to the exact metre on every resized geofence radius.
+ * Rank every site for a fix (containing sites first, then nearest distance),
+ * mirroring the server's `rankFences` logic for both Polygon and Circle fences.
  */
 export function rankSites(
   sites: readonly GeoFenceSite[] | null | undefined,
@@ -152,8 +278,19 @@ export function rankSites(
   return (sites ?? [])
     .filter(isUsableSite)
     .map((site) => {
-      const rawDistance = haversineMeters(latitude, longitude, site.latitude, site.longitude);
-      const distanceMeters = Math.round(rawDistance);
+      const centerDistance = haversineMeters(latitude, longitude, site.latitude, site.longitude);
+      if (hasValidPolygon(site)) {
+        const withinGeofence = isPointInPolygon(latitude, longitude, site.geofencePolygon);
+        const edgeDist = Math.round(
+          distanceToPolygonEdgeMeters(latitude, longitude, site.geofencePolygon)
+        );
+        return {
+          site,
+          distanceMeters: withinGeofence ? Math.round(centerDistance) : edgeDist,
+          withinGeofence,
+        };
+      }
+      const distanceMeters = Math.round(centerDistance);
       return {
         site,
         distanceMeters,
@@ -162,7 +299,9 @@ export function rankSites(
     })
     .sort(
       (a, b) =>
-        a.distanceMeters - b.distanceMeters || a.site.branch.localeCompare(b.site.branch)
+        Number(b.withinGeofence) - Number(a.withinGeofence) ||
+        a.distanceMeters - b.distanceMeters ||
+        a.site.branch.localeCompare(b.site.branch)
     );
 }
 
@@ -213,14 +352,20 @@ export function sessionSites(session: {
 
   const home = session.geofence;
   if (home && home.method !== "Biometric" && hasFence(home) && home.branch) {
+    const mean = hasValidPolygon(home) ? polygonMeanCentroid(home.geofencePolygon) : null;
+    const lat = isFiniteNumber(home.latitude) ? Number(home.latitude) : Number(mean?.latitude ?? 0);
+    const lng = isFiniteNumber(home.longitude) ? Number(home.longitude) : Number(mean?.longitude ?? 0);
+    const radius = isFiniteNumber(home.radiusMeters) && home.radiusMeters > 0 ? Number(home.radiusMeters) : 100;
     return [
       {
         id: -1,
         branch: home.branch,
         method: home.method,
-        latitude: Number(home.latitude),
-        longitude: Number(home.longitude),
-        radiusMeters: Number(home.radiusMeters),
+        latitude: lat,
+        longitude: lng,
+        radiusMeters: radius,
+        geofenceShape: home.geofenceShape,
+        geofencePolygon: home.geofencePolygon ?? null,
       },
     ];
   }

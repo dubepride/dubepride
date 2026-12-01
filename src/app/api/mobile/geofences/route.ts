@@ -47,6 +47,8 @@ export async function GET(request: NextRequest): Promise<Response> {
     latitude: fence.latitude,
     longitude: fence.longitude,
     radiusMeters: fence.radiusMeters,
+    geofenceShape: fence.geofenceShape,
+    geofencePolygon: fence.geofencePolygon,
   }));
 
   let homeGeofence: MobileGeofenceConfig | null = null;
@@ -102,13 +104,16 @@ export async function GET(request: NextRequest): Promise<Response> {
     if (home) {
       homeGeofence = {
         configured:
-          isFiniteCoordinate(home.latitude, home.longitude) && isValidRadius(home.radiusMeters),
+          (home.geofenceShape === "Polygon" && (home.geofencePolygon?.length ?? 0) >= 3) ||
+          (isFiniteCoordinate(home.latitude, home.longitude) && isValidRadius(home.radiusMeters)),
         method: home.method,
         label: home.label,
         branch: home.branch,
         latitude: home.latitude,
         longitude: home.longitude,
         radiusMeters: home.radiusMeters,
+        geofenceShape: home.geofenceShape,
+        geofencePolygon: home.geofencePolygon ?? null,
       };
     }
   }

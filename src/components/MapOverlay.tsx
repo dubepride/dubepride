@@ -26,7 +26,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useAuth } from "@/components/AuthProvider";
-import MapCanvas, { type MapCircle, type MapMarker } from "./MapCanvas";
+import MapCanvas, { type MapCircle, type MapMarker, type MapPolygon } from "./MapCanvas";
 import { IconLocate, IconMap, IconX } from "./icons";
 import type { MapOverviewResponse } from "@/lib/types";
 
@@ -126,13 +126,27 @@ export default function MapOverlay({ hidden = false }: { hidden?: boolean }) {
 
   const circles: MapCircle[] = useMemo(
     () =>
-      (data?.sites ?? []).map((site) => ({
-        id: `site-${site.id}`,
-        latitude: site.latitude,
-        longitude: site.longitude,
-        radiusMeters: site.radiusMeters,
-        tone: site.mobile ? "neon" : "muted",
-      })),
+      (data?.sites ?? [])
+        .filter((site) => site.geofenceShape !== "Polygon" || !site.geofencePolygon?.length)
+        .map((site) => ({
+          id: `site-${site.id}`,
+          latitude: site.latitude,
+          longitude: site.longitude,
+          radiusMeters: site.radiusMeters,
+          tone: site.mobile ? "neon" : "muted",
+        })),
+    [data]
+  );
+
+  const polygons: MapPolygon[] = useMemo(
+    () =>
+      (data?.sites ?? [])
+        .filter((site) => site.geofenceShape === "Polygon" && (site.geofencePolygon?.length ?? 0) >= 3)
+        .map((site) => ({
+          id: `site-${site.id}`,
+          points: site.geofencePolygon!,
+          tone: site.mobile ? "neon" : "muted",
+        })),
     [data]
   );
 
@@ -229,6 +243,7 @@ export default function MapOverlay({ hidden = false }: { hidden?: boolean }) {
                   center={center}
                   markers={markers}
                   circles={circles}
+                  polygons={polygons}
                   focus={focus}
                   height="100%"
                   className="bb-map-overlay__canvas"

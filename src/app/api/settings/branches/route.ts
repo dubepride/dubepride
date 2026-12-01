@@ -18,7 +18,12 @@
 
 import type { NextRequest } from "next/server";
 import { requirePermission } from "@/lib/auth";
-import { createBranch, listBranches } from "@/lib/db";
+import {
+  createBranch,
+  isPentagonGeofenceGloballyEnabled,
+  listBranches,
+  setPentagonGeofenceGloballyEnabled,
+} from "@/lib/db";
 import {
   hasClockingConfig,
   readClockingConfig,
@@ -36,8 +41,38 @@ export async function GET(): Promise<Response> {
   const guard = await requirePermission("can_manage_branches");
   if (guard) return guard;
 
-  const payload: BranchesResponse = { branches: await listBranches(), generatedAt: Date.now() };
+  const [branches, pentagonEnabled] = await Promise.all([
+    listBranches(),
+    isPentagonGeofenceGloballyEnabled(),
+  ]);
+  const payload: BranchesResponse = {
+    branches,
+    pentagonEnabled,
+    generatedAt: Date.now(),
+  };
   return Response.json(payload, { headers: NO_STORE });
+}
+
+export async function PATCH(request: NextRequest): Promise<Response> {
+  const guard = await requirePermission("can_manage_branches");
+  if (guard) return guard;
+
+  let pentagonEnabled: boolean | null = null;
+  try {
+    const body = (await request.json()) as { pentagonEnabled?: unknown };
+    if (typeof body?.pentagonEnabled === "boolean") {
+      pentagonEnabled = body.pentagonEnabled;
+    }
+  } catch {
+    return bad("Invalid JSON body.");
+  }
+
+  if (pentagonEnabled === null) {
+    return bad("Provide a boolean `pentagonEnabled` value.");
+  }
+
+  await setPentagonGeofenceGloballyEnabled(pentagonEnabled);
+  return Response.json({ ok: true, pentagonEnabled }, { headers: NO_STORE });
 }
 
 export async function POST(request: NextRequest): Promise<Response> {

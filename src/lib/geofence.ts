@@ -16,7 +16,14 @@
  *  it never removes or alters the ADMS push listener or the ERP sync engine.
  */
 
-import type { ClockingMethod } from "./types";
+import {
+  hasSelfIntersection,
+  isValidVertex,
+  MAX_POLYGON_CORNERS,
+  MIN_VALID_POLYGON_VERTICES,
+  type GeoVertex,
+} from "./polygon-geofence.ts";
+import type { ClockingMethod, GeofenceShape } from "./types";
 
 /** Canonical stored values, in UI order (Biometric first = the default). */
 export const CLOCKING_METHODS: readonly ClockingMethod[] = ["Biometric", "Geofence", "Both"];
@@ -139,12 +146,23 @@ export function haversineMetersRounded(
 /* Request-body helpers (shared by the Branches + Terminals APIs)       */
 /* ------------------------------------------------------------------ */
 
+/** Normalise admin/API fence geometry into "Circle" | "Polygon" (safe default "Circle"). */
+export function normalizeGeofenceShape(raw: unknown): GeofenceShape {
+  if (typeof raw === "string") {
+    const v = raw.trim().toLowerCase();
+    if (v === "polygon" || v === "pentagon" || v === "corners") return "Polygon";
+  }
+  return "Circle";
+}
+
 /** Partial clocking configuration pulled from an untrusted request body. */
 export interface ClockingConfigBody {
   clockingMethod?: ClockingMethod;
   latitude?: number | null;
   longitude?: number | null;
   geofenceRadiusMeters?: number | null;
+  geofenceShape?: GeofenceShape;
+  geofencePolygon?: GeoVertex[] | null;
 }
 
 /** Coerce an optional numeric field: absent → undefined, blank/junk → null. */
@@ -163,6 +181,23 @@ function optionalNumber(value: unknown): number | null | undefined {
 function firstPresent(...values: unknown[]): unknown {
   for (const value of values) if (value !== undefined) return value;
   return undefined;
+}
+
+function readPolygonBody(raw: unknown): GeoVertex[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!Array.isArray(raw)) return [];
+  if (raw.length === 0) return null;
+  return raw.map((item) => {
+    if (!item || typeof item !== "object") return { latitude: Number.NaN, longitude: Number.NaN };
+    const pt = item as { latitude?: unknown; lat?: unknown; longitude?: unknown; lng?: unknown; lon?: unknown };
+    const lat = Number(pt.latitude ?? pt.lat ?? Number.NaN);
+    const lng = Number(pt.longitude ?? pt.lng ?? pt.lon ?? Number.NaN);
+    return {
+      latitude: Number.isFinite(lat) ? Number(lat.toFixed(6)) : lat,
+      longitude: Number.isFinite(lng) ? Number(lng.toFixed(6)) : lng,
+    };
+  });
 }
 
 /**
@@ -186,16 +221,28 @@ export function readClockingConfig(body: Record<string, unknown>): ClockingConfi
     firstPresent(body.geofenceRadiusMeters, body.geofence_radius_meters, body.radiusMeters, body.radius)
   );
   if (radius !== undefined) out.geofenceRadiusMeters = radius;
+
+  for (const key of ["geofenceShape", "geofence_shape", "shape"]) {
+    if (body[key] !== undefined) {
+      out.geofenceShape = normalizeGeofenceShape(body[key]);
+      break;
+    }
+  }
+  const polygon = readPolygonBody(firstPresent(body.geofencePolygon, body.geofence_polygon, body.polygon));
+  if (polygon !== undefined) out.geofencePolygon = polygon;
+
   return out;
 }
 
-/** True when the caller sent at least one Phase 15 field. */
+/** True when the caller sent at least one clocking/geofence field. */
 export function hasClockingConfig(config: ClockingConfigBody): boolean {
   return (
     config.clockingMethod !== undefined ||
     config.latitude !== undefined ||
     config.longitude !== undefined ||
-    config.geofenceRadiusMeters !== undefined
+    config.geofenceRadiusMeters !== undefined ||
+    config.geofenceShape !== undefined ||
+    config.geofencePolygon !== undefined
   );
 }
 
@@ -222,6 +269,21 @@ export function validateClockingConfig(config: ClockingConfigBody): string | nul
     !isValidRadius(config.geofenceRadiusMeters)
   ) {
     return "Geofence radius must be between 1 and 100000 metres.";
+  }
+  if (config.geofencePolygon !== undefined && config.geofencePolygon !== null) {
+    const pts = config.geofencePolygon;
+    if (pts.length < MIN_VALID_POLYGON_VERTICES || pts.length > MAX_POLYGON_CORNERS) {
+      return `Polygon geofence must have between ${MIN_VALID_POLYGON_VERTICES} and ${MAX_POLYGON_CORNERS} corners.`;
+    }
+    if (!pts.every((pt) => isValidVertex(pt))) {
+      return "Every polygon corner must have valid latitude (-90..90) and longitude (-180..180).";
+    }
+    if (hasSelfIntersection(pts)) {
+      return "Polygon corners form crossing edges — auto-order or untwist them before saving.";
+    }
+  }
+  if (config.geofenceShape === "Polygon" && config.geofencePolygon === null) {
+    return "Mark at least 3 corners before enabling Pentagon geofencing.";
   }
   return null;
 }
