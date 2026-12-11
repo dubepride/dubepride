@@ -1,82 +1,149 @@
 /**
- * Isomorphic formatting helpers — safe to import from server components,
- * client components, API routes and the mock generator.
+ * Isomorphic formatting & Zimbabwe-timezone helpers — safe to import from
+ * server components, client components, API routes, and unit tests.
  *
- * All timestamps throughout the bridge are stored as epoch milliseconds
- * (integer) in SQLite. Formatting always happens at the edges so the
- * stored values stay timezone-safe.
+ * All timestamps throughout BioBridge are stored as UTC epoch milliseconds.
+ * Every boundary, clock readout, shift check, and day key is anchored to
+ * `Africa/Harare` (CAT, UTC+02:00, no DST) so serverless hosts running in
+ * UTC evaluate identical dates and attendance verdicts as Zimbabwe offices.
  */
+
+export const APP_TIMEZONE = "Africa/Harare";
+export const APP_TZ_OFFSET_MS = 2 * 60 * 60_000;
+
+const MONTHS_SHORT = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+const WEEKDAYS_LONG = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+] as const;
+
+/** Shift epoch ms by +02:00 so Date.prototype.getUTC* reads Zimbabwe wall-clock components. */
+function appLocalDate(ms: number): Date {
+  return new Date(ms + APP_TZ_OFFSET_MS);
+}
 
 /** Pad a number to two digits: 7 → "07". */
 export function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
-/** Start of the current local day (midnight) as epoch ms. */
-export function startOfTodayMs(now: number = Date.now()): number {
-  const d = new Date(now);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
+/** Weekday index in Zimbabwe time (`0 = Sunday` … `6 = Saturday`). */
+export function appWeekdayIndex(ms: number): number {
+  return appLocalDate(ms).getUTCDay();
 }
 
-/** 24-hour wall clock: "14:03:07". Used by the master clock. */
+/** Fractional wall-clock hour in Zimbabwe time (`13:45` → `13.75`). */
+export function appHourOf(ms: number): number {
+  const d = appLocalDate(ms);
+  return d.getUTCHours() + d.getUTCMinutes() / 60;
+}
+
+/** Full English weekday name in Zimbabwe time (`"Monday"` …). */
+export function formatWeekdayLong(ms: number): string {
+  return WEEKDAYS_LONG[appWeekdayIndex(ms)];
+}
+
+/**
+ * Parse a strict `"YYYY-MM-DD"` calendar key into `00:00:00` Zimbabwe time
+ * as UTC epoch milliseconds (`null` for malformed or impossible dates like `2026-02-31`).
+ */
+export function parseAppDateKey(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!m) return null;
+  const ms =
+    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) - APP_TZ_OFFSET_MS;
+  if (!Number.isFinite(ms) || dateKeyOf(ms) !== trimmed) return null;
+  return ms;
+}
+
+/** Start of the current Zimbabwe calendar day (00:00:00 CAT) as UTC epoch ms. */
+export function startOfTodayMs(now: number = Date.now()): number {
+  const d = appLocalDate(now);
+  return (
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) -
+    APP_TZ_OFFSET_MS
+  );
+}
+
+/** 24-hour wall clock in CAT: "14:03:07". Used by the master clock. */
 export function formatClockTime(input: Date | number): string {
-  const d = input instanceof Date ? input : new Date(input);
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(
-    d.getSeconds()
+  const ms = input instanceof Date ? input.getTime() : input;
+  const d = appLocalDate(ms);
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(
+    d.getUTCSeconds()
   )}`;
 }
 
-/** Feed timestamps: "08:02:07 AM" (matches the spec's live-feed example). */
+/** Feed timestamps in CAT: "08:02:07 AM". */
 export function formatFeedTime(ms: number): string {
-  const d = new Date(ms);
-  const h = d.getHours();
+  const d = appLocalDate(ms);
+  const h = d.getUTCHours();
   const ampm = h < 12 ? "AM" : "PM";
   const h12 = h % 12 === 0 ? 12 : h % 12;
-  return `${pad2(h12)}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())} ${ampm}`;
+  return `${pad2(h12)}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} ${ampm}`;
 }
 
-/** Human date line under the master clock: "Wednesday · 07 October 2026". */
+/** Human date line under the master clock in Africa/Harare: "Wednesday, 07 October 2026". */
 export function formatLongDate(date: Date): string {
   return new Intl.DateTimeFormat("en-GB", {
     weekday: "long",
     day: "2-digit",
     month: "long",
     year: "numeric",
+    timeZone: APP_TIMEZONE,
   }).format(date);
 }
 
-/** Compact timestamp for tables: "07 Oct, 14:03". */
+/** Compact timestamp for tables in CAT: "07 Oct, 14:03". */
 export function formatDateTime(ms: number): string {
-  const d = new Date(ms);
-  const day = pad2(d.getDate());
-  const month = d.toLocaleString("en-GB", { month: "short" });
-  return `${day} ${month}, ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const d = appLocalDate(ms);
+  const day = pad2(d.getUTCDate());
+  const month = MONTHS_SHORT[d.getUTCMonth()];
+  return `${day} ${month}, ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
 
-/** Date only: "07 Oct". */
+/** Date only in CAT: "07 Oct". */
 export function formatDate(ms: number): string {
-  const d = new Date(ms);
-  const day = pad2(d.getDate());
-  const month = d.toLocaleString("en-GB", { month: "short" });
+  const d = appLocalDate(ms);
+  const day = pad2(d.getUTCDate());
+  const month = MONTHS_SHORT[d.getUTCMonth()];
   return `${day} ${month}`;
 }
 
-/** "YYYY-MM-DD" string → "07 Oct". */
+/** "YYYY-MM-DD" string → "07 Oct" (timezone-independent). */
 export function formatDateString(ymd: string): string {
-  const d = new Date(ymd + "T00:00:00");
-  if (isNaN(d.getTime())) return ymd;
-  const day = pad2(d.getDate());
-  const month = d.toLocaleString("en-GB", { month: "short" });
-  return `${day} ${month}`;
+  const ms = parseAppDateKey(ymd);
+  if (ms === null) return ymd;
+  return formatDate(ms);
 }
 
-/** ERP-facing punch time in device/server local time: "2026-10-07 08:02:07". */
+/** ERP-facing punch time in Zimbabwe local time: "2026-10-07 08:02:07". */
 export function formatPunchTime(ms: number): string {
-  const d = new Date(ms);
+  const d = appLocalDate(ms);
   return (
-    `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
-    `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+    `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ` +
+    `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`
   );
 }
 
@@ -104,13 +171,13 @@ export function initials(name: string): string {
 /* Phase 2 helpers — timesheets & multi-punch presentation             */
 /* ------------------------------------------------------------------ */
 
-/** Timesheet clock cells: "08:02 AM" (seconds omitted for readability). */
+/** Timesheet clock cells in CAT: "08:02 AM" (seconds omitted for readability). */
 export function formatTime12(ms: number): string {
-  const d = new Date(ms);
-  const h = d.getHours();
+  const d = appLocalDate(ms);
+  const h = d.getUTCHours();
   const ampm = h < 12 ? "AM" : "PM";
   const h12 = h % 12 === 0 ? 12 : h % 12;
-  return `${pad2(h12)}:${pad2(d.getMinutes())} ${ampm}`;
+  return `${pad2(h12)}:${pad2(d.getUTCMinutes())} ${ampm}`;
 }
 
 /** Worked durations: "7h 42m", "45m", "0h 00m". */
@@ -122,13 +189,13 @@ export function formatDuration(ms: number): string {
   return `${h}h ${pad2(m)}m`;
 }
 
-/** Compact date label used in tables/timesheets: "07 Oct". */
+/** Compact date label used in tables/timesheets in CAT: "07 Oct". */
 export function formatDayLabel(d: Date): string {
-  return `${pad2(d.getDate())} ${d.toLocaleString("en-GB", { month: "short" })}`;
+  return formatDate(d.getTime());
 }
 
-/** Day key safe for grouping across DST boundaries: "2026-10-07". */
+/** Day key safe for grouping across any server timezone (CAT): "2026-10-07". */
 export function dateKeyOf(ms: number): string {
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const d = appLocalDate(ms);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
 }

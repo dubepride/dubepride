@@ -536,7 +536,7 @@ function BranchRow({
             <p className="truncate text-sm font-semibold text-ink">{branch.name}</p>
             <ClockingMethodBadge
               method={branch.clockingMethod}
-              radiusMeters={branch.geofenceRadiusMeters}
+              radiusMeters={isPolygonOn && pentagonEnabled ? null : branch.geofenceRadiusMeters}
             />
             {isPolygonOn ? (
               <span className={`chip ${pentagonEnabled ? "chip--neon" : "chip--warn"}`}>
@@ -555,7 +555,11 @@ function BranchRow({
                 <span className="font-mono text-ink/70">
                   {formatCoordinate(branch.latitude, branch.longitude)}
                 </span>
-                {branch.geofenceRadiusMeters ? ` @ ${branch.geofenceRadiusMeters} m` : ""}
+                {isPolygonOn && pentagonEnabled
+                  ? ` · pentagon active (${savedCorners} corners)`
+                  : branch.geofenceRadiusMeters
+                    ? ` @ ${branch.geofenceRadiusMeters} m`
+                    : ""}
               </>
             ) : null}
           </p>

@@ -25,8 +25,8 @@ import {
 } from "react-native";
 import { WebView } from "react-native-webview";
 
-import { haversineMeters } from "@/lib/geo";
-import type { GeofenceConfig, GeoFenceSite } from "@/lib/types";
+import { haversineMeters, isInsideFence } from "@/lib/geo";
+import type { GeofenceConfig, GeoFenceSite, GeofenceShape, GeofenceVertex } from "@/lib/types";
 import { COLORS, FONT, RADIUS, SPACING } from "@/theme";
 
 export interface SiteMapProps {
@@ -40,10 +40,19 @@ export interface SiteMapProps {
   height?: number;
 }
 
+interface RadarSite {
+  branch: string;
+  latitude: number;
+  longitude: number;
+  radiusMeters: number;
+  geofenceShape: GeofenceShape;
+  geofencePolygon: GeofenceVertex[] | null;
+}
+
 interface RadarPayload {
-  sites: { branch: string; latitude: number; longitude: number; radiusMeters: number }[];
-  home: { branch: string; latitude: number; longitude: number; radiusMeters: number } | null;
-  center: { latitude: number; longitude: number; branch: string; radiusMeters: number };
+  sites: RadarSite[];
+  home: RadarSite | null;
+  center: RadarSite;
   initialMe: { latitude: number; longitude: number; accuracy: number | null } | null;
 }
 
@@ -51,28 +60,44 @@ function safeJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c");
 }
 
+function hasUsablePolygon(
+  shape?: GeofenceShape,
+  poly?: readonly GeofenceVertex[] | null
+): poly is GeofenceVertex[] {
+  return shape === "Polygon" && Array.isArray(poly) && poly.length >= 3;
+}
+
 function buildRadarPayload(props: SiteMapProps): RadarPayload {
-  const sites = (props.sites ?? [])
-    .filter((s) => Number.isFinite(s.latitude) && Number.isFinite(s.longitude) && s.radiusMeters > 0)
+  const sites: RadarSite[] = (props.sites ?? [])
+    .filter(
+      (s) =>
+        (Number.isFinite(s.latitude) && Number.isFinite(s.longitude) && s.radiusMeters > 0) ||
+        hasUsablePolygon(s.geofenceShape, s.geofencePolygon)
+    )
     .map((s) => ({
       branch: s.branch,
       latitude: s.latitude,
       longitude: s.longitude,
       radiusMeters: s.radiusMeters,
+      geofenceShape: s.geofenceShape ?? "Circle",
+      geofencePolygon: s.geofencePolygon ?? null,
     }));
 
   const homeConfig = props.home;
-  const home =
+  const home: RadarSite | null =
     homeConfig &&
-    Number.isFinite(homeConfig.latitude) &&
-    Number.isFinite(homeConfig.longitude) &&
-    (homeConfig.radiusMeters ?? 0) > 0 &&
-    homeConfig.branch
+    homeConfig.branch &&
+    ((Number.isFinite(homeConfig.latitude) &&
+      Number.isFinite(homeConfig.longitude) &&
+      (homeConfig.radiusMeters ?? 0) > 0) ||
+      hasUsablePolygon(homeConfig.geofenceShape, homeConfig.geofencePolygon))
       ? {
           branch: homeConfig.branch,
           latitude: Number(homeConfig.latitude),
           longitude: Number(homeConfig.longitude),
-          radiusMeters: Number(homeConfig.radiusMeters),
+          radiusMeters: Number(homeConfig.radiusMeters || 50),
+          geofenceShape: homeConfig.geofenceShape ?? "Circle",
+          geofencePolygon: homeConfig.geofencePolygon ?? null,
         }
       : null;
 
@@ -86,35 +111,32 @@ function buildRadarPayload(props: SiteMapProps): RadarPayload {
       : null;
 
   const insideSite = me
-    ? sites.find(
-        (s) => Math.round(haversineMeters(me.latitude, me.longitude, s.latitude, s.longitude)) <= s.radiusMeters
-      ) ?? null
+    ? sites.find((s) => isInsideFence(s, me.latitude, me.longitude)) ?? null
     : null;
 
-  const anchor = insideSite
-    ? {
-        latitude: insideSite.latitude,
-        longitude: insideSite.longitude,
-        branch: insideSite.branch,
-        radiusMeters: insideSite.radiusMeters,
-      }
+  const anchor: RadarSite = insideSite
+    ? insideSite
     : home
-      ? {
-          latitude: home.latitude,
-          longitude: home.longitude,
-          branch: home.branch,
-          radiusMeters: home.radiusMeters,
-        }
+      ? home
       : sites[0]
-        ? {
-            latitude: sites[0].latitude,
-            longitude: sites[0].longitude,
-            branch: sites[0].branch,
-            radiusMeters: sites[0].radiusMeters,
-          }
+        ? sites[0]
         : me
-          ? { latitude: me.latitude, longitude: me.longitude, branch: "Current GPS", radiusMeters: 20 }
-          : { latitude: -20.1725, longitude: 28.5752, branch: "Standard Center", radiusMeters: 20 };
+          ? {
+              latitude: me.latitude,
+              longitude: me.longitude,
+              branch: "Current GPS",
+              radiusMeters: 20,
+              geofenceShape: "Circle",
+              geofencePolygon: null,
+            }
+          : {
+              latitude: -20.1725,
+              longitude: 28.5752,
+              branch: "Standard Center",
+              radiusMeters: 20,
+              geofenceShape: "Circle",
+              geofencePolygon: null,
+            };
 
   return {
     sites,
@@ -295,6 +317,65 @@ function buildRadarHtml(payload: RadarPayload): string {
     return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
   }
 
+  function hasPoly(site) {
+    return site && site.geofenceShape === 'Polygon' && Array.isArray(site.geofencePolygon) && site.geofencePolygon.length >= 3;
+  }
+
+  function projectLatLngPts(verts) {
+    var pts = [];
+    for (var i = 0; i < verts.length; i++) {
+      pts.push(projectToMeters(verts[i].latitude, verts[i].longitude));
+    }
+    return pts;
+  }
+
+  function pointInPoly(px, py, pts) {
+    var inside = false;
+    for (var i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      var xi = pts[i].x, yi = pts[i].y;
+      var xj = pts[j].x, yj = pts[j].y;
+      if (((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) || 1e-12) + xi)) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  function distToSegment(px, py, ax, ay, bx, by) {
+    var dx = bx - ax, dy = by - ay;
+    var len2 = dx * dx + dy * dy;
+    var t = len2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
+    var rx = ax + t * dx - px, ry = ay + t * dy - py;
+    return Math.sqrt(rx * rx + ry * ry);
+  }
+
+  function distToPolyEdges(px, py, pts) {
+    var minD = Infinity;
+    for (var i = 0; i < pts.length; i++) {
+      var a = pts[i], b = pts[(i + 1) % pts.length];
+      var d = distToSegment(px, py, a.x, a.y, b.x, b.y);
+      if (d < minD) minD = d;
+    }
+    return minD;
+  }
+
+  function latLngInsideSite(site, lat, lng) {
+    if (hasPoly(site)) {
+      var cosL = Math.cos(site.latitude * Math.PI / 180);
+      var px = (lng - site.longitude) * (111320 * cosL);
+      var py = (lat - site.latitude) * 111320;
+      var sPts = [];
+      for (var k = 0; k < site.geofencePolygon.length; k++) {
+        sPts.push({
+          x: (site.geofencePolygon[k].longitude - site.longitude) * (111320 * cosL),
+          y: (site.geofencePolygon[k].latitude - site.latitude) * 111320
+        });
+      }
+      return pointInPoly(px, py, sPts);
+    }
+    return Math.round(haversineM(lat, lng, site.latitude, site.longitude)) <= site.radiusMeters;
+  }
+
   window.updateFix = function(lat, lng, accuracy) {
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
 
@@ -306,7 +387,7 @@ function buildRadarHtml(payload: RadarPayload): string {
       for (var i = 0; i < data.sites.length; i++) {
         var st = data.sites[i];
         var d = haversineM(lat, lng, st.latitude, st.longitude);
-        if (Math.round(d) <= st.radiusMeters && !containingSite) {
+        if (latLngInsideSite(st, lat, lng) && !containingSite) {
           containingSite = st;
         }
         if (d < bestDist) {
@@ -315,12 +396,14 @@ function buildRadarHtml(payload: RadarPayload): string {
         }
       }
       var chosen = containingSite || bestSite;
-      if (chosen && (data.center.branch !== chosen.branch || data.center.radiusMeters !== chosen.radiusMeters)) {
+      if (chosen && (data.center.branch !== chosen.branch || data.center.radiusMeters !== chosen.radiusMeters || data.center.geofenceShape !== chosen.geofenceShape)) {
         data.center = {
           latitude: chosen.latitude,
           longitude: chosen.longitude,
           branch: chosen.branch,
-          radiusMeters: chosen.radiusMeters
+          radiusMeters: chosen.radiusMeters,
+          geofenceShape: chosen.geofenceShape || 'Circle',
+          geofencePolygon: chosen.geofencePolygon || null
         };
         centerLat = chosen.latitude;
         centerLng = chosen.longitude;
@@ -349,7 +432,7 @@ function buildRadarHtml(payload: RadarPayload): string {
     window.updateFix(data.initialMe.latitude, data.initialMe.longitude, data.initialMe.accuracy);
   }
 
-  function updateHUD(distMeters, inside, inBuffer, accuracy) {
+  function updateHUD(distMeters, inside, inBuffer, accuracy, isPoly, outsideWallMeters) {
     if (accuracy !== null) {
       hudAccVal.textContent = '±' + Math.round(accuracy) + 'm';
     } else {
@@ -358,16 +441,16 @@ function buildRadarHtml(payload: RadarPayload): string {
 
     hudTitle.className = 'status-main ' + (inside ? 'inside' : inBuffer ? 'buffer' : 'outside');
     if (inside) {
-      hudStatusText.textContent = 'INSIDE GEOFENCE';
+      hudStatusText.textContent = isPoly ? 'INSIDE PENTAGON' : 'INSIDE GEOFENCE';
       hudSubText.textContent = data.center.branch + ' · ' + distMeters.toFixed(1) + 'm from centre';
     } else if (inBuffer) {
-      var outsideM = (distMeters - defaultRadius).toFixed(1);
+      var outsideM = (isPoly ? outsideWallMeters : (distMeters - defaultRadius)).toFixed(1);
       hudStatusText.textContent = 'BUFFER ZONE';
-      hudSubText.textContent = '+' + outsideM + 'm outside boundary (' + distMeters.toFixed(1) + 'm from centre)';
+      hudSubText.textContent = '+' + outsideM + 'm outside ' + (isPoly ? 'Pentagon wall' : 'boundary (' + distMeters.toFixed(1) + 'm from centre)');
     } else {
-      var outsideM = (distMeters - defaultRadius).toFixed(1);
-      hudStatusText.textContent = 'OUTSIDE GEOFENCE';
-      hudSubText.textContent = '+' + outsideM + 'm outside boundary (' + distMeters.toFixed(1) + 'm from centre)';
+      var outsideM2 = (isPoly ? outsideWallMeters : (distMeters - defaultRadius)).toFixed(1);
+      hudStatusText.textContent = isPoly ? 'OUTSIDE PENTAGON' : 'OUTSIDE GEOFENCE';
+      hudSubText.textContent = '+' + outsideM2 + 'm outside ' + (isPoly ? 'Pentagon wall' : 'boundary (' + distMeters.toFixed(1) + 'm from centre)');
     }
   }
 
@@ -393,37 +476,81 @@ function buildRadarHtml(payload: RadarPayload): string {
     drawRadarRings(cx, cy);
 
     data.sites.forEach(function (site) {
-      var sp = projectToMeters(site.latitude, site.longitude);
-      var scx = cx + sp.x * scale;
-      var scy = cy - sp.y * scale;
-      var sRadPx = site.radiusMeters * scale;
-      var bufferRadPx = (site.radiusMeters + 15) * scale;
+      if (hasPoly(site)) {
+        var pts = projectLatLngPts(site.geofencePolygon);
+        var minY = Infinity;
+        ctx.beginPath();
+        for (var pIdx = 0; pIdx < pts.length; pIdx++) {
+          var sx = cx + pts[pIdx].x * scale;
+          var sy = cy - pts[pIdx].y * scale;
+          if (sy < minY) minY = sy;
+          if (pIdx === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(0, 230, 118, 0.14)';
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = '#00e676';
+        ctx.shadowColor = '#00e676';
+        ctx.shadowBlur = 10;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
 
-      ctx.beginPath();
-      ctx.arc(scx, scy, bufferRadPx, 0, Math.PI * 2);
-      ctx.setLineDash([4, 4]);
-      ctx.lineWidth = 1.2;
-      ctx.strokeStyle = 'rgba(0, 212, 255, 0.35)';
-      ctx.stroke();
-      ctx.setLineDash([]);
+        for (var cIdx = 0; cIdx < pts.length; cIdx++) {
+          var vx = cx + pts[cIdx].x * scale;
+          var vy = cy - pts[cIdx].y * scale;
+          ctx.beginPath();
+          ctx.arc(vx, vy, 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#00e676';
+          ctx.fill();
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = '#0b0c10';
+          ctx.stroke();
+        }
 
-      ctx.beginPath();
-      ctx.arc(scx, scy, sRadPx, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(0, 230, 118, 0.12)';
-      ctx.fill();
-      ctx.lineWidth = 2.5;
-      ctx.strokeStyle = '#00e676';
-      ctx.shadowColor = '#00e676';
-      ctx.shadowBlur = 10;
-      ctx.stroke();
-      ctx.shadowBlur = 0;
+        var sp = projectToMeters(site.latitude, site.longitude);
+        var scx = cx + sp.x * scale;
+        var scy = cy - sp.y * scale;
+        drawCrosshair(scx, scy, 7, '#00e676');
 
-      drawCrosshair(scx, scy, 7, '#00e676');
+        ctx.font = 'bold 10px monospace';
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.fillText(site.branch + ' (' + pts.length + 'c Pentagon)', scx, minY - 8);
+      } else {
+        var spC = projectToMeters(site.latitude, site.longitude);
+        var scxC = cx + spC.x * scale;
+        var scyC = cy - spC.y * scale;
+        var sRadPx = site.radiusMeters * scale;
+        var bufferRadPx = (site.radiusMeters + 15) * scale;
 
-      ctx.font = 'bold 10px monospace';
-      ctx.fillStyle = '#ffffff';
-      ctx.textAlign = 'center';
-      ctx.fillText(site.branch + ' (' + site.radiusMeters + 'm)', scx, scy - sRadPx - 6);
+        ctx.beginPath();
+        ctx.arc(scxC, scyC, bufferRadPx, 0, Math.PI * 2);
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = 'rgba(0, 212, 255, 0.35)';
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.beginPath();
+        ctx.arc(scxC, scyC, sRadPx, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(0, 230, 118, 0.12)';
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = '#00e676';
+        ctx.shadowColor = '#00e676';
+        ctx.shadowBlur = 10;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+
+        drawCrosshair(scxC, scyC, 7, '#00e676');
+
+        ctx.font = 'bold 10px monospace';
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.fillText(site.branch + ' (' + site.radiusMeters + 'm)', scxC, scyC - sRadPx - 6);
+      }
     });
 
     drawCompass(cx, cy);
@@ -433,11 +560,22 @@ function buildRadarHtml(payload: RadarPayload): string {
       var my = cy - curPos.y * scale;
 
       var distMeters = Math.sqrt(curPos.x * curPos.x + curPos.y * curPos.y);
-      var bufferRadius = defaultRadius + 15;
-      var isInside = Math.round(distMeters) <= defaultRadius;
-      var isBuffer = !isInside && distMeters <= bufferRadius;
+      var isPolyActive = hasPoly(data.center);
+      var isInside = false;
+      var isBuffer = false;
+      var outsideWallMeters = 0;
+      if (isPolyActive) {
+        var centerPolyPts = projectLatLngPts(data.center.geofencePolygon);
+        isInside = pointInPoly(curPos.x, curPos.y, centerPolyPts);
+        outsideWallMeters = distToPolyEdges(curPos.x, curPos.y, centerPolyPts);
+        isBuffer = !isInside && outsideWallMeters <= 15;
+      } else {
+        var bufferRadius = defaultRadius + 15;
+        isInside = Math.round(distMeters) <= defaultRadius;
+        isBuffer = !isInside && distMeters <= bufferRadius;
+      }
 
-      updateHUD(distMeters, isInside, isBuffer, targetPos.accuracy);
+      updateHUD(distMeters, isInside, isBuffer, targetPos.accuracy, isPolyActive, outsideWallMeters);
 
       var dotColor = isInside ? '#00e676' : isBuffer ? '#f59e0b' : '#ef4444';
       var haloColor = isInside ? 'rgba(0, 230, 118, 0.18)' : isBuffer ? 'rgba(245, 158, 11, 0.18)' : 'rgba(239, 68, 68, 0.18)';
@@ -639,10 +777,18 @@ export function SiteMap({ sites, home, me, height = 260 }: SiteMapProps): React.
   // Signature of all fence radii & coordinates so Radar updates geometry when admin changes geofence
   const fenceSignature = useMemo(() => {
     const sitesSig = (sites ?? [])
-      .map((s) => `${s.branch}:${s.latitude}:${s.longitude}:${s.radiusMeters}`)
+      .map((s) => {
+        const polySig = s.geofencePolygon
+          ? s.geofencePolygon.map((v) => `${v.latitude.toFixed(6)},${v.longitude.toFixed(6)}`).join(";")
+          : "";
+        return `${s.branch}:${s.latitude}:${s.longitude}:${s.radiusMeters}:${s.geofenceShape ?? "Circle"}:${polySig}`;
+      })
       .join("|");
+    const homePolySig = home?.geofencePolygon
+      ? home.geofencePolygon.map((v) => `${v.latitude.toFixed(6)},${v.longitude.toFixed(6)}`).join(";")
+      : "";
     const homeSig = home
-      ? `${home.branch ?? ""}:${home.latitude ?? ""}:${home.longitude ?? ""}:${home.radiusMeters ?? ""}`
+      ? `${home.branch ?? ""}:${home.latitude ?? ""}:${home.longitude ?? ""}:${home.radiusMeters ?? ""}:${home.geofenceShape ?? "Circle"}:${homePolySig}`
       : "none";
     return `${sitesSig}::${homeSig}`;
   }, [sites, home]);

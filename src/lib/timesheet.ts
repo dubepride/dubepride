@@ -16,38 +16,42 @@
  *  tested, used from API routes, or reused client-side.
  */
 
-import { dateKeyOf, formatDayLabel } from "@/lib/format";
+import {
+  appHourOf,
+  appWeekdayIndex,
+  dateKeyOf,
+  formatDayLabel,
+  formatWeekdayLong,
+  startOfTodayMs,
+} from "./format.ts";
 import type {
   EmployeePunchRow,
   TimesheetDay,
   TimesheetPunch,
   TimesheetWeek,
-} from "@/lib/types";
+} from "./types.ts";
 
 /* ------------------------------------------------------------------ */
 /* Calendar helpers                                                    */
 /* ------------------------------------------------------------------ */
 
-/** Local midnight of the Monday that opens `ms`'s week. */
+const DAY_MS = 86_400_000;
+
+/** Zimbabwe midnight (`00:00:00 CAT`) of the Monday that opens `ms`'s week. */
 export function startOfWeekMs(ms: number): number {
-  const d = new Date(ms);
-  d.setHours(0, 0, 0, 0);
-  d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); // Monday = 0
-  return d.getTime();
+  const dayStart = startOfTodayMs(ms);
+  const offset = (appWeekdayIndex(dayStart) + 6) % 7; // Monday = 0
+  return dayStart - offset * DAY_MS;
 }
 
-/** DST-safe day arithmetic: local midnight of `ms` + `n` days. */
+/** Zimbabwe calendar day arithmetic: midnight CAT of `ms` + `n` days. */
 export function addDays(ms: number, n: number): number {
-  const d = new Date(ms);
-  d.setDate(d.getDate() + n);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
+  return startOfTodayMs(ms) + n * DAY_MS;
 }
 
-/** Fractional local hour: 13:45 → 13.75 (drives the punch labels). */
+/** Fractional Zimbabwe hour: 13:45 CAT → 13.75 (drives the punch labels). */
 function hourOf(ms: number): number {
-  const d = new Date(ms);
-  return d.getHours() + d.getMinutes() / 60;
+  return appHourOf(ms);
 }
 
 /* ------------------------------------------------------------------ */
@@ -133,7 +137,7 @@ export function buildDay(dateMs: number, rows: EmployeePunchRow[], now: number):
   const date = new Date(dateMs);
   return {
     dateKey: dateKeyOf(dateMs),
-    dayName: date.toLocaleDateString("en-GB", { weekday: "long" }),
+    dayName: formatWeekdayLong(dateMs),
     dateLabel: formatDayLabel(date),
     dateMs,
     punches,
@@ -182,11 +186,11 @@ export function buildTimesheet(
 ): TimesheetWeek[] {
   const now = opts.now ?? Date.now();
 
-  // 1. Bucket punches by local day. Sunday punches are excluded — the
+  // 1. Bucket punches by Zimbabwe day. Sunday punches are excluded — the
   //    working week is Monday–Saturday (Sunday = rest day).
   const byDay = new Map<string, EmployeePunchRow[]>();
   for (const row of logs) {
-    if (new Date(row.Timestamp).getDay() === 0) continue;
+    if (appWeekdayIndex(row.Timestamp) === 0) continue;
     const key = dateKeyOf(row.Timestamp);
     const bucket = byDay.get(key);
     if (bucket) bucket.push(row);
@@ -224,10 +228,7 @@ export function buildTimesheet(
       totals,
     });
 
-    const nextMonday = new Date(cursor);
-    nextMonday.setDate(nextMonday.getDate() + 7);
-    nextMonday.setHours(0, 0, 0, 0);
-    cursor = nextMonday.getTime();
+    cursor = addDays(cursor, 7);
   }
 
   // 3. Human labels once indices are final.

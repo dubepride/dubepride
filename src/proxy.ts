@@ -97,6 +97,8 @@ function routePermission(pathname: string): PermissionKey | null {
 }
 
 function isPublic(pathname: string): boolean {
+  const lower = pathname.toLowerCase();
+  if (lower === "/iclock" || lower.startsWith("/iclock/")) return true;
   if (PUBLIC_PATHS.has(pathname)) return true;
   // Strict base-path matching: `nextUrl.pathname` never carries a query
   // string, so a `${p}?` branch would be dead code. Compare whole paths
@@ -114,6 +116,11 @@ function fallbackLanding(permissions: Record<string, boolean>): string {
 
 export async function proxy(request: NextRequest): Promise<NextResponse> {
   const { pathname } = request.nextUrl;
+  // Fast-path public machine & webhook endpoints without reading cookies/DB on every poll.
+  if (pathname !== "/login" && isPublic(pathname)) {
+    return NextResponse.next();
+  }
+
   const cookieToken = request.cookies.get(SESSION_COOKIE)?.value;
   const isTabletApi = pathname.startsWith("/api/tablet/");
   const bearerToken = !cookieToken && isTabletApi ? extractBearerToken(request) : null;

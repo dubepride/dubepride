@@ -23,20 +23,11 @@
 import type { NextRequest } from "next/server";
 import { requireAdmin } from "@/lib/auth";
 import { listGeofenceActivity } from "@/lib/db";
-import { startOfTodayMs } from "@/lib/format";
+import { parseAppDateKey, startOfTodayMs } from "@/lib/format";
 import type { GeofenceActivityResponse } from "@/lib/types";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 const DAY_MS = 86_400_000;
-
-/** "2026-10-09" → local midnight epoch ms (null when malformed). */
-function parseDay(value: string | null): number | null {
-  if (!value) return null;
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
-  if (!m) return null;
-  const ms = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0).getTime();
-  return Number.isFinite(ms) ? ms : null;
-}
 
 export async function GET(request: NextRequest): Promise<Response> {
   const guard = await requireAdmin();
@@ -45,8 +36,8 @@ export async function GET(request: NextRequest): Promise<Response> {
   const sp = request.nextUrl.searchParams;
   const today = startOfTodayMs();
 
-  const fromMs = parseDay(sp.get("from")) ?? today - 6 * DAY_MS;
-  const toDay = parseDay(sp.get("to")) ?? today;
+  const fromMs = parseAppDateKey(sp.get("from")) ?? today - 6 * DAY_MS;
+  const toDay = parseAppDateKey(sp.get("to")) ?? today;
   const toMs = toDay + DAY_MS;
 
   const branch = (sp.get("branch") ?? "").trim();

@@ -20,7 +20,7 @@
  *  pairing + formatting runs server-side (API route) and in the browser.
  */
 
-import { dateKeyOf, formatPunchTime, formatTime12 } from "@/lib/format";
+import { appWeekdayIndex, dateKeyOf, formatPunchTime, formatTime12 } from "@/lib/format";
 import { addDays, buildDay } from "@/lib/timesheet";
 import type {
   EmployeePunchRow,
@@ -145,7 +145,7 @@ export function buildExportDays(
       ...p,
       flag: flags.get(p.logId) ?? null,
     }));
-    const isRestDay = new Date(cursor).getDay() === 0;
+    const isRestDay = appWeekdayIndex(cursor) === 0;
 
     days.push({
       ...base,

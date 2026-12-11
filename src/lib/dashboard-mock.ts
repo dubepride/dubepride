@@ -33,7 +33,7 @@ export interface EmployeeStatusRow {
 }
 
 export const EMPLOYEE_STATUS: EmployeeStatusRow[] = [
-  { employeeId: 1, erpUserId: "EMP1001", name: "Pride Admin", department: "IT", status: "NOT IN", time: "—" },
+  { employeeId: 1, erpUserId: "EMP1001", name: "Admin", department: "IT", status: "NOT IN", time: "—" },
 ];
 
 /* ------------------------------------------------------------------ */

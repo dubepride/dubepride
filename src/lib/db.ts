@@ -42,7 +42,7 @@ import {
   type SqlValue,
 } from "@/lib/sqlite";
 import { EXCEPTION_LABELS, EXCEPTION_RULES, EXCEPTION_TYPES } from "@/lib/exception-meta";
-import { dateKeyOf, formatPunchTime, startOfTodayMs } from "@/lib/format";
+import { appWeekdayIndex, dateKeyOf, formatPunchTime, startOfTodayMs } from "@/lib/format";
 import {
   allPermissions,
   countEnabled,
@@ -66,6 +66,7 @@ import {
   serializePolygonJson,
   type GeoVertex,
 } from "@/lib/polygon-geofence";
+import { startOfDayInTimezoneMs, type ParsedDeviceCmdReturn } from "@/lib/device-protocol";
 import { verifySessionToken } from "@/lib/session";
 import type {
   AccessLevelDto,
@@ -77,6 +78,8 @@ import type {
   BranchRow,
   ClockingMethod,
   DashboardMetrics,
+  DeviceCommandDto,
+  DeviceCommandRow,
   EmployeeImportItem,
   EmployeeImportResult,
   EmployeePunchRow,
@@ -227,6 +230,7 @@ async function bootstrap(client: Client): Promise<void> {
   await backfillEmployeeMeta(client);
   await seedSystemAccounts(client);
   await ensureSeedAdmin(client);
+  await ensureRenamePrideToAdmin(client);
   await ensureDefaultTabletAccount(client);
   if (seedDemoData()) await seedAttendanceHistory(client);
 }
@@ -382,11 +386,27 @@ async function migrate(db: Client): Promise<void> {
       Updated_At       INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS Device_Commands (
+      Command_ID     INTEGER PRIMARY KEY AUTOINCREMENT,
+      Terminal_ID    INTEGER NOT NULL,
+      Command_Type   TEXT    NOT NULL,
+      Command_Text   TEXT    NOT NULL,
+      Status         TEXT    NOT NULL DEFAULT 'Pending',
+      Attempts       INTEGER NOT NULL DEFAULT 0,
+      Return_Code    INTEGER,
+      Result_Payload TEXT,
+      Created_By     TEXT,
+      Created_At     INTEGER NOT NULL,
+      Sent_At        INTEGER,
+      Acked_At       INTEGER
+    );
+
     CREATE INDEX IF NOT EXISTS idx_logs_emp  ON Attendance_Logs (Employee_ID, Timestamp);
     CREATE INDEX IF NOT EXISTS idx_logs_sync ON Attendance_Logs (ERP_Sync_Status, Log_ID);
     CREATE INDEX IF NOT EXISTS idx_logs_ts   ON Attendance_Logs (Timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_tor_emp   ON Time_Off_Requests (Employee_ID);
     CREATE INDEX IF NOT EXISTS idx_presence_seen ON Employee_Presence (Last_Seen DESC);
+    CREATE INDEX IF NOT EXISTS idx_devcmd_term_status ON Device_Commands (Terminal_ID, Status, Command_ID);
   `);
 
   // Columns introduced by later phases — upgrade older data files in place.
@@ -440,6 +460,10 @@ async function migrate(db: Client): Promise<void> {
   await ensureColumn(db, "Terminals", "Comm_Key", "Comm_Key TEXT DEFAULT ''");
   await ensureColumn(db, "Terminals", "Timezone", "Timezone TEXT NOT NULL DEFAULT 'Africa/Harare'");
   await ensureColumn(db, "Terminals", "Direction_Mode", "Direction_Mode TEXT NOT NULL DEFAULT 'Auto'");
+  await ensureColumn(db, "Terminals", "Attlog_Stamp", "Attlog_Stamp TEXT NOT NULL DEFAULT '0'");
+  await ensureColumn(db, "Terminals", "Operlog_Stamp", "Operlog_Stamp TEXT NOT NULL DEFAULT '0'");
+  await ensureColumn(db, "Terminals", "Push_Version", "Push_Version TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "Terminals", "Device_Info", "Device_Info TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "Branches", "Geofence_Shape", "Geofence_Shape TEXT NOT NULL DEFAULT 'Circle'");
   await ensureColumn(db, "Branches", "Geofence_Polygon_JSON", "Geofence_Polygon_JSON TEXT");
 }
@@ -489,10 +513,10 @@ interface SeedEmployee {
 }
 
 /**
- * Live default roster — only Pride Admin (EMP1001).
+ * Live default roster — only Admin (EMP1001).
  */
 const SEED_EMPLOYEES: SeedEmployee[] = [
-  { erp: "EMP1001", name: "Pride Admin", enrolled: 1, department: "IT", position: "Administrator", shiftId: 2, branch: "", fingers: 5 },
+  { erp: "EMP1001", name: "Admin", enrolled: 1, department: "IT", position: "Administrator", shiftId: 2, branch: "", fingers: 5 },
 ];
 
 const LEGACY_DEMO_NAMES: string[] = [
@@ -644,7 +668,7 @@ async function ensureBranchCoverage(db: Client): Promise<void> {
  * position/shift; anything unknown falls back to a Department default.
  */
 async function backfillEmployeeMeta(db: Client): Promise<void> {
-  // 1. Purge legacy fake demo employees & their punches so only real staff (e.g. Pride Admin) remain
+  // 1. Purge legacy fake demo employees & their punches so only real staff (e.g. Admin) remain
   if (!seedDemoData() && LEGACY_DEMO_NAMES.length > 0) {
     const namePlaceholders = placeholders(LEGACY_DEMO_NAMES.length);
     await exec(
@@ -686,12 +710,12 @@ async function backfillEmployeeMeta(db: Client): Promise<void> {
          OR ERP_User_ID GLOB 'EMP_*'`
   );
 
-  // 2b. Repair Pride Admin (and any employee whose ERP_User_ID was truncated to 'EMP' or 'EMP0*' by earlier LIKE '_')
+  // 2b. Repair Admin (and any employee whose ERP_User_ID was truncated to 'EMP' or 'EMP0*' by earlier LIKE '_')
   await exec(
     db,
     `UPDATE OR IGNORE Employees
         SET ERP_User_ID = 'EMP1001'
-      WHERE (Full_Name = 'Pride Admin' OR ERP_User_ID = 'EMP' OR ERP_User_ID = 'EMP1' OR ERP_User_ID = 'EMP01' OR ERP_User_ID = 'EMP001')
+      WHERE (Full_Name IN ('Admin', 'Pride Admin') OR ERP_User_ID = 'EMP' OR ERP_User_ID = 'EMP1' OR ERP_User_ID = 'EMP01' OR ERP_User_ID = 'EMP001')
         AND NOT EXISTS (SELECT 1 FROM Employees WHERE ERP_User_ID = 'EMP1001')`
   );
   await exec(
@@ -701,26 +725,26 @@ async function backfillEmployeeMeta(db: Client): Promise<void> {
       WHERE ERP_User_ID = 'EMP' OR ERP_User_ID GLOB 'EMP0*'`
   );
 
-  // 3. Ensure Pride Admin (EMP1001) exists if roster is completely empty
+  // 3. Ensure Admin (EMP1001) exists if roster is completely empty
   const empCount = (await queryOne<{ c: number }>(db, "SELECT COUNT(*) AS c FROM Employees"))?.c ?? 0;
   if (empCount === 0) {
     await seedRoster(db);
   }
 
-  // 3b. Ensure the admin System_Accounts row is linked to Pride Admin (EMP1001)
-  const prideRow = await queryOne<{ id: number }>(
+  // 3b. Ensure the admin System_Accounts row is linked to Admin (EMP1001)
+  const adminEmpRow = await queryOne<{ id: number }>(
     db,
-    "SELECT Employee_ID AS id FROM Employees WHERE ERP_User_ID = 'EMP1001' OR Full_Name = 'Pride Admin' LIMIT 1"
+    "SELECT Employee_ID AS id FROM Employees WHERE ERP_User_ID = 'EMP1001' OR LOWER(TRIM(Full_Name)) IN ('admin', 'pride admin', 'pride') LIMIT 1"
   );
-  if (prideRow) {
+  if (adminEmpRow) {
     await exec(
       db,
       `UPDATE System_Accounts
-          SET Employee_ID = ?, First_Name = 'Pride', Surname = 'Admin'
+          SET Employee_ID = ?, First_Name = 'Admin', Surname = ''
         WHERE lower(Company_Email) = 'admin@biobridge.com'
           AND (Employee_ID IS NULL OR Employee_ID <> ?)`,
-      prideRow.id,
-      prideRow.id
+      adminEmpRow.id,
+      adminEmpRow.id
     );
   }
 
@@ -839,7 +863,7 @@ async function seedAttendanceHistory(db: Client): Promise<void> {
   const today = startOfTodayMs();
   for (let back = 6; back >= 1; back--) {
     const dayStart = today - back * 86_400_000;
-    const dow = new Date(dayStart).getDay();
+    const dow = appWeekdayIndex(dayStart);
     if (dow === 0) continue; // Sunday — the bridge classifies Mon–Sat only.
 
     for (const emp of employees) {
@@ -1282,8 +1306,8 @@ interface SeedAccount {
  * serverless, unless BIOBRIDGE_SEED_DEMO_ACCOUNTS=true.
  */
 const SEED_ADMIN: SeedAccount = {
-  first: "Pride",
-  surname: "Admin",
+  first: "Admin",
+  surname: "",
   email: "admin@biobridge.com",
   password: "admin",
   level: "IT Administrator",
@@ -1422,6 +1446,39 @@ async function ensureSeedAdmin(db: Client): Promise<void> {
     db,
     "INSERT OR REPLACE INTO App_Meta (Key, Value) VALUES (?, ?)",
     ADMIN_LOGIN_MARKER,
+    String(Date.now())
+  );
+}
+
+const RENAME_PRIDE_TO_ADMIN_MARKER = "rename_pride_to_admin_v1";
+
+/** One-time idempotent migration renaming legacy "Pride" / "Pride Admin" rows to "Admin". */
+async function ensureRenamePrideToAdmin(db: Client): Promise<void> {
+  const done = await queryOne<{ v: string }>(
+    db,
+    "SELECT Value AS v FROM App_Meta WHERE Key = ?",
+    RENAME_PRIDE_TO_ADMIN_MARKER
+  );
+  if (done) return;
+
+  await exec(
+    db,
+    `UPDATE Employees
+        SET Full_Name = 'Admin'
+      WHERE LOWER(TRIM(Full_Name)) IN ('pride admin', 'pride')
+         OR (UPPER(TRIM(ERP_User_ID)) = 'EMP1001' AND LOWER(Full_Name) LIKE '%pride%')`
+  );
+  await exec(
+    db,
+    `UPDATE System_Accounts
+        SET First_Name = 'Admin', Surname = ''
+      WHERE LOWER(TRIM(First_Name)) IN ('pride', 'pride admin')
+         OR (lower(Company_Email) = 'admin@biobridge.com' AND (LOWER(First_Name) LIKE '%pride%' OR LOWER(Surname) LIKE '%pride%'))`
+  );
+  await run(
+    db,
+    "INSERT OR REPLACE INTO App_Meta (Key, Value) VALUES (?, ?)",
+    RENAME_PRIDE_TO_ADMIN_MARKER,
     String(Date.now())
   );
 }
@@ -1985,8 +2042,8 @@ export async function updateSystemAccount(
   const surname = (patch.surname !== undefined ? String(patch.surname) : row.Surname).trim();
   const email = (patch.email !== undefined ? String(patch.email) : row.Company_Email).trim().toLowerCase();
 
-  if (!first || !surname || !email) {
-    return { ok: false, reason: "First name, surname and company email are required." };
+  if (!first || !email) {
+    return { ok: false, reason: "First name and company email are required." };
   }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return { ok: false, reason: "Enter a valid company email address." };
@@ -2082,10 +2139,10 @@ export async function findOrCreateAccountForEmployee(
   );
   if (byEmpId) return byEmpId;
 
-  // 2. If this is EMP1001 / Pride Admin, link to the admin account
+  // 2. If this is EMP1001 / Admin, link to the admin account
   if (
     employee.ERP_User_ID.toUpperCase() === "EMP1001" ||
-    employee.Full_Name.toLowerCase() === "pride admin"
+    ["admin", "pride admin", "pride"].includes(employee.Full_Name.trim().toLowerCase())
   ) {
     const adminAcc = await findAccountByEmail("admin@biobridge.com");
     if (adminAcc) {
@@ -3304,12 +3361,32 @@ export async function allTerminalRows(): Promise<TerminalRow[]> {
  * Device registry for /api/terminals — joined with today's capture count
  * so the Clocking Devices page can show live activity per device.
  */
+/** Terminals without a heartbeat within 3 minutes transition to Offline. */
+export const TERMINAL_ONLINE_WINDOW_MS = 3 * 60_000;
+
+export async function expireStaleTerminals(db: Client): Promise<void> {
+  const cutoff = Date.now() - TERMINAL_ONLINE_WINDOW_MS;
+  await exec(
+    db,
+    `UPDATE Terminals
+        SET Status = 'Offline'
+      WHERE Status = 'Online'
+        AND Clocking_Method <> 'Geofence'
+        AND (Last_Ping IS NULL OR Last_Ping < ?)`,
+    cutoff
+  );
+}
+
 export async function listTerminals(): Promise<TerminalJoinedRow[]> {
+  const db = await getDb();
+  await expireStaleTerminals(db);
   return await queryAll<TerminalJoinedRow>(
-    await getDb(),
+    db,
     `SELECT t.*,
             (SELECT COUNT(*) FROM Attendance_Logs l
-              WHERE l.Terminal_ID = t.Terminal_ID AND l.Timestamp >= ?) AS Scans_Today
+              WHERE l.Terminal_ID = t.Terminal_ID AND l.Timestamp >= ?) AS Scans_Today,
+            (SELECT COUNT(*) FROM Device_Commands c
+              WHERE c.Terminal_ID = t.Terminal_ID AND c.Status IN ('Pending', 'Sent')) AS Pending_Commands
        FROM Terminals t
       ORDER BY t.Terminal_ID`,
     startOfTodayMs()
@@ -3383,7 +3460,9 @@ export async function findTerminal(
       )) ?? null;
   }
 
-  if (!found && validIp) {
+  // Only fall back to client IP when FIRM firmware sent neither SN nor MAC;
+  // otherwise sibling terminals sharing one branch NAT router would collide.
+  if (!found && !sn && !mac && validIp) {
     found =
       (await queryOne<TerminalRow>(
         db,
@@ -3488,6 +3567,237 @@ export async function setTerminalStatus(terminalId: number, status: TerminalStat
 /** Heartbeat: refresh Last_Ping on every device currently reporting Online. */
 export async function pingOnlineTerminals(): Promise<void> {
   await exec(await getDb(), "UPDATE Terminals SET Last_Ping = ? WHERE Status = 'Online'", Date.now());
+}
+
+/** Look up one terminal by primary key. */
+export async function terminalById(terminalId: number): Promise<TerminalRow | null> {
+  if (!Number.isInteger(terminalId) || terminalId <= 0) return null;
+  return (
+    (await queryOne<TerminalRow>(
+      await getDb(),
+      "SELECT * FROM Terminals WHERE Terminal_ID = ?",
+      terminalId
+    )) ?? null
+  );
+}
+
+/** Persist non-empty ADMS stamp, push version, and device hardware summary fields. */
+export async function updateTerminalProtocolMeta(
+  db: Client,
+  terminalId: number,
+  meta: {
+    attlogStamp?: string | null;
+    operlogStamp?: string | null;
+    pushVersion?: string | null;
+    deviceInfo?: string | null;
+  }
+): Promise<void> {
+  const updates: string[] = [];
+  const params: SQLInputValue[] = [];
+  if (meta.attlogStamp !== undefined && meta.attlogStamp !== null && meta.attlogStamp !== "") {
+    updates.push("Attlog_Stamp = ?");
+    params.push(meta.attlogStamp.trim());
+  }
+  if (meta.operlogStamp !== undefined && meta.operlogStamp !== null && meta.operlogStamp !== "") {
+    updates.push("Operlog_Stamp = ?");
+    params.push(meta.operlogStamp.trim());
+  }
+  if (meta.pushVersion !== undefined && meta.pushVersion !== null && meta.pushVersion !== "") {
+    updates.push("Push_Version = ?");
+    params.push(meta.pushVersion.trim());
+  }
+  if (meta.deviceInfo !== undefined && meta.deviceInfo !== null && meta.deviceInfo !== "") {
+    updates.push("Device_Info = ?");
+    params.push(meta.deviceInfo.trim());
+  }
+  if (updates.length === 0) return;
+  params.push(terminalId);
+  await exec(db, `UPDATE Terminals SET ${updates.join(", ")} WHERE Terminal_ID = ?`, ...params);
+}
+
+/** Merge a newly enrolled finger slot (0..4) reported via OPERLOG into Employees. */
+export async function recordDeviceEnrolledFinger(
+  db: Client,
+  employeeRef: string,
+  fingerIndex: number
+): Promise<boolean> {
+  if (!Number.isInteger(fingerIndex) || fingerIndex < 0 || fingerIndex > 4) return false;
+  const employee = await resolveEmployee(db, employeeRef);
+  if (!employee) return false;
+  const existing = parseFingers(employee.Fingers_Enrolled);
+  const serialized = serializeFingers([...existing, fingerIndex]);
+  await exec(
+    db,
+    "UPDATE Employees SET Fingers_Enrolled = ?, Fingerprint_Enrolled = 1 WHERE Employee_ID = ?",
+    serialized,
+    employee.Employee_ID
+  );
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Two-Way ADMS Device Command Queue (/iclock/getrequest & devicecmd) */
+/* ------------------------------------------------------------------ */
+
+export async function queueDeviceCommand({
+  terminalId,
+  commandType,
+  commandText,
+  createdBy = null,
+}: {
+  terminalId: number;
+  commandType: string;
+  commandText: string;
+  createdBy?: string | null;
+}): Promise<number> {
+  const db = await getDb();
+  const { lastId } = await run(
+    db,
+    `INSERT INTO Device_Commands
+       (Terminal_ID, Command_Type, Command_Text, Status, Attempts, Created_By, Created_At)
+     VALUES (?, ?, ?, 'Pending', 0, ?, ?)`,
+    terminalId,
+    commandType,
+    commandText,
+    createdBy,
+    Date.now()
+  );
+  return lastId;
+}
+
+export async function listDeviceCommands(
+  terminalId: number,
+  limit = 30
+): Promise<DeviceCommandDto[]> {
+  const rows = await queryAll<DeviceCommandRow>(
+    await getDb(),
+    `SELECT * FROM Device_Commands
+      WHERE Terminal_ID = ?
+      ORDER BY Command_ID DESC
+      LIMIT ?`,
+    terminalId,
+    Math.max(1, Math.min(100, limit))
+  );
+  return rows.map((r) => ({
+    id: r.Command_ID,
+    terminalId: r.Terminal_ID,
+    commandType: r.Command_Type,
+    commandText: r.Command_Text,
+    status: r.Status,
+    attempts: r.Attempts,
+    returnCode: r.Return_Code,
+    resultPayload: r.Result_Payload,
+    createdBy: r.Created_By,
+    createdAt: r.Created_At,
+    sentAt: r.Sent_At,
+    ackedAt: r.Acked_At,
+  }));
+}
+
+const COMMAND_ACK_TIMEOUT_MS = 90_000;
+const COMMAND_MAX_ATTEMPTS = 3;
+
+/** Dequeue pending ADMS commands for a polling terminal (retrying stale unacked dispatches). */
+export async function dequeueDeviceCommands(
+  db: Client,
+  terminalId: number,
+  limit = 10
+): Promise<DeviceCommandRow[]> {
+  const now = Date.now();
+  const staleBefore = now - COMMAND_ACK_TIMEOUT_MS;
+
+  await exec(
+    db,
+    `UPDATE Device_Commands
+        SET Status = 'Failed',
+            Result_Payload = 'Timed out without device acknowledgement',
+            Acked_At = ?
+      WHERE Terminal_ID = ?
+        AND Status = 'Sent'
+        AND Sent_At IS NOT NULL
+        AND Sent_At < ?
+        AND Attempts >= ?`,
+    now,
+    terminalId,
+    staleBefore,
+    COMMAND_MAX_ATTEMPTS
+  );
+
+  await exec(
+    db,
+    `UPDATE Device_Commands
+        SET Status = 'Pending'
+      WHERE Terminal_ID = ?
+        AND Status = 'Sent'
+        AND Sent_At IS NOT NULL
+        AND Sent_At < ?
+        AND Attempts < ?`,
+    terminalId,
+    staleBefore,
+    COMMAND_MAX_ATTEMPTS
+  );
+
+  const pending = await queryAll<DeviceCommandRow>(
+    db,
+    `SELECT * FROM Device_Commands
+      WHERE Terminal_ID = ? AND Status = 'Pending'
+      ORDER BY Command_ID ASC
+      LIMIT ?`,
+    terminalId,
+    Math.max(1, Math.min(25, limit))
+  );
+
+  if (pending.length === 0) return [];
+
+  const ids = pending.map((c) => c.Command_ID);
+  await exec(
+    db,
+    `UPDATE Device_Commands
+        SET Status = 'Sent',
+            Attempts = Attempts + 1,
+            Sent_At = ?
+      WHERE Command_ID IN (${placeholders(ids.length)})`,
+    now,
+    ...ids
+  );
+
+  return pending.map((r) => ({
+    ...r,
+    Status: "Sent",
+    Attempts: r.Attempts + 1,
+    Sent_At: now,
+  }));
+}
+
+/** Record execution statuses posted back by a terminal to /iclock/devicecmd. */
+export async function acknowledgeDeviceCommands(
+  db: Client,
+  terminalId: number,
+  returns: ParsedDeviceCmdReturn[]
+): Promise<number> {
+  if (returns.length === 0) return 0;
+  const now = Date.now();
+  let acked = 0;
+  for (const r of returns) {
+    const status = r.returnCode === 0 ? "Executed" : "Failed";
+    const res = await run(
+      db,
+      `UPDATE Device_Commands
+          SET Status = ?,
+              Return_Code = ?,
+              Result_Payload = ?,
+              Acked_At = ?
+        WHERE Command_ID = ? AND Terminal_ID = ?`,
+      status,
+      r.returnCode,
+      r.raw,
+      now,
+      r.id,
+      terminalId
+    );
+    if (res.changes > 0) acked += 1;
+  }
+  return acked;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3735,7 +4045,9 @@ export async function updateTerminal(
 }
 
 export async function deleteTerminal(terminalId: number) {
-  await exec(await getDb(), "DELETE FROM Terminals WHERE Terminal_ID = ?", terminalId);
+  const db = await getDb();
+  await exec(db, "DELETE FROM Device_Commands WHERE Terminal_ID = ?", terminalId);
+  await exec(db, "DELETE FROM Terminals WHERE Terminal_ID = ?", terminalId);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3789,17 +4101,34 @@ export async function resolveGeofenceLocation(opts: {
   if (mac) {
     const t = await findTerminal(db, { mac });
     if (t) {
+      const parentBranch = t.Branch_Name ? await branchByName(t.Branch_Name) : null;
+      const globalEnabled = parentBranch ? await isPentagonGeofenceGloballyEnabled() : false;
+      const polyInfo = parentBranch
+        ? effectiveBranchPolygon(parentBranch, globalEnabled)
+        : { shape: "Circle" as GeofenceShape, polygon: null };
+      let latitude = finiteOrNull(t.Latitude);
+      let longitude = finiteOrNull(t.Longitude);
+      let radiusMeters = finiteOrNull(t.Geofence_Radius_Meters);
+      if (polyInfo.shape === "Polygon" && polyInfo.polygon) {
+        const centroid = polygonCentroid(polyInfo.polygon);
+        if (centroid) {
+          if (latitude === null) latitude = centroid.latitude;
+          if (longitude === null) longitude = centroid.longitude;
+        }
+        const bounding = Math.max(15, Math.ceil(polygonBoundingRadiusMeters(polyInfo.polygon)));
+        radiusMeters = Math.max(radiusMeters ?? 0, bounding);
+      }
       return {
         kind: "terminal",
         id: t.Terminal_ID,
         label: t.Location_Name,
         branch: t.Branch_Name || null,
         method: normalizeClockingMethod(t.Clocking_Method),
-        latitude: t.Latitude,
-        longitude: t.Longitude,
-        radiusMeters: t.Geofence_Radius_Meters,
-        geofenceShape: "Circle",
-        geofencePolygon: null,
+        latitude,
+        longitude,
+        radiusMeters,
+        geofenceShape: polyInfo.shape,
+        geofencePolygon: polyInfo.polygon,
       };
     }
   }
@@ -4153,13 +4482,21 @@ export interface PunchInput {
   /** Hardware device identifier and model name for mobile punches (Phase 19). */
   deviceId?: string | null;
   deviceName?: string | null;
+  /** Prevent duplicate insertions when hardware replays an ATTLOG batch. */
+  deduplicate?: boolean;
+  /** IANA timezone for local day-boundary IN/OUT alternation. */
+  timezone?: string;
 }
 
 /**
- * Alternate IN → OUT → IN … across the employee's day, starting on IN.
- * Unregistered ids (Employee_ID IS NULL) always land as IN.
+ * Alternate IN → OUT → IN … across the employee's local calendar day,
+ * starting on IN. Unregistered ids (Employee_ID IS NULL) always land as IN.
  */
-export async function inferDirection(employeeId: number | null, timestamp: number): Promise<PunchDirection> {
+export async function inferDirection(
+  employeeId: number | null,
+  timestamp: number,
+  timezone = "Africa/Harare"
+): Promise<PunchDirection> {
   if (employeeId === null) return "IN";
   const last = await queryOne<{ Direction: PunchDirection }>(
     await getDb(),
@@ -4169,7 +4506,7 @@ export async function inferDirection(employeeId: number | null, timestamp: numbe
       ORDER BY Timestamp DESC, Log_ID DESC
       LIMIT 1`,
     employeeId,
-    startOfTodayMs(timestamp),
+    startOfDayInTimezoneMs(timestamp, timezone),
     timestamp
   );
   if (!last) return "IN";
@@ -4188,7 +4525,50 @@ export async function insertPunch(input: PunchInput): Promise<number> {
   const db = await getDb();
   const employee = input.employeeRef ? await resolveEmployee(db, input.employeeRef) : null;
   const employeeId = employee?.Employee_ID ?? null;
-  const direction = input.direction ?? await inferDirection(employeeId, input.timestamp);
+
+  if (input.deduplicate) {
+    const existing =
+      employeeId !== null
+        ? input.terminalId != null
+          ? await queryOne<{ Log_ID: number }>(
+              db,
+              `SELECT Log_ID FROM Attendance_Logs
+                WHERE Employee_ID = ? AND Timestamp = ? AND Terminal_ID = ?
+                LIMIT 1`,
+              employeeId,
+              input.timestamp,
+              input.terminalId
+            )
+          : await queryOne<{ Log_ID: number }>(
+              db,
+              `SELECT Log_ID FROM Attendance_Logs
+                WHERE Employee_ID = ? AND Timestamp = ? AND Terminal_ID IS NULL
+                LIMIT 1`,
+              employeeId,
+              input.timestamp
+            )
+        : input.terminalId != null
+          ? await queryOne<{ Log_ID: number }>(
+              db,
+              `SELECT Log_ID FROM Attendance_Logs
+                WHERE Employee_ID IS NULL AND Timestamp = ? AND Terminal_ID = ? AND Raw_Payload = ?
+                LIMIT 1`,
+              input.timestamp,
+              input.terminalId,
+              input.rawPayload ?? null
+            )
+          : await queryOne<{ Log_ID: number }>(
+              db,
+              `SELECT Log_ID FROM Attendance_Logs
+                WHERE Employee_ID IS NULL AND Timestamp = ? AND Terminal_ID IS NULL AND Raw_Payload = ?
+                LIMIT 1`,
+              input.timestamp,
+              input.rawPayload ?? null
+            );
+    if (existing) return existing.Log_ID;
+  }
+
+  const direction = input.direction ?? await inferDirection(employeeId, input.timestamp, input.timezone);
 
   const { lastId } = await run(
     db,
@@ -4275,6 +4655,7 @@ const FEED_LIMIT = 40;
 
 export async function getDashboard(): Promise<{ metrics: DashboardMetrics; summary: AttendanceSummary; feed: FeedEntry[] }> {
   const db = await getDb();
+  await expireStaleTerminals(db);
   const dayStart = startOfTodayMs();
 
   const terminalsTotal = (await queryOne<{ c: number }>(db, "SELECT COUNT(*) AS c FROM Terminals"))?.c ?? 0;
@@ -4347,6 +4728,7 @@ export async function getDashboard(): Promise<{ metrics: DashboardMetrics; summa
 }
 
 const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
 const MINUTE_MS = 60_000;
 const DEFAULT_SHIFT_START_MINUTES = 8 * 60; // Day 08:00 fallback
 
@@ -4642,19 +5024,17 @@ export async function getReports(days: number = REPORT_DAYS_DEFAULT): Promise<Re
   const db = await getDb();
   const now = Date.now();
 
-  const base = new Date(now);
-  base.setHours(0, 0, 0, 0);
-  const todayStart = base.getTime();
+  const todayStart = startOfTodayMs(now);
 
   const dayList = Array.from({ length: windowDays }, (_, index) => {
-    const date = new Date(
-      base.getFullYear(),
-      base.getMonth(),
-      base.getDate() - (windowDays - 1 - index)
-    );
-    const startMs = date.getTime();
-    const next = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1);
-    return { key: dateKeyOf(startMs), date, startMs, endMs: next.getTime() };
+    const startMs = todayStart - (windowDays - 1 - index) * DAY_MS;
+    const endMs = startMs + DAY_MS;
+    return {
+      key: dateKeyOf(startMs),
+      weekday: appWeekdayIndex(startMs),
+      startMs,
+      endMs,
+    };
   });
 
   const fromMs = dayList[0].startMs;
@@ -4786,7 +5166,7 @@ export async function getReports(days: number = REPORT_DAYS_DEFAULT): Promise<Re
     if (!employee || !day) continue;
 
     const shift = shiftFor(employee);
-    const scheduled = shift.days.has(DAY_CODES[day.date.getDay()]);
+    const scheduled = shift.days.has(DAY_CODES[day.weekday]);
     if (scheduled && employee.Created_At <= day.endMs) {
       expectedDays += 1;
       attendedDays += 1;
@@ -4884,7 +5264,7 @@ export async function getReports(days: number = REPORT_DAYS_DEFAULT): Promise<Re
 
     for (const day of dayList) {
       if (employee.Created_At >= day.endMs) continue;
-      if (!shift.days.has(DAY_CODES[day.date.getDay()])) continue;
+      if (!shift.days.has(DAY_CODES[day.weekday])) continue;
       if (groups.has(`${employee.Employee_ID}:${day.key}`)) continue;
 
       const shiftStartMs = day.startMs + shift.startMin * MINUTE_MS;

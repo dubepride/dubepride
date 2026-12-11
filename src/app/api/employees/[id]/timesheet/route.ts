@@ -29,7 +29,7 @@ import {
   parseFingers,
   resolveEmployee,
 } from "@/lib/db";
-import { dateKeyOf } from "@/lib/format";
+import { dateKeyOf, parseAppDateKey, startOfTodayMs } from "@/lib/format";
 import {
   buildExportDays,
   exportFilename,
@@ -48,23 +48,6 @@ const NO_STORE = { "Cache-Control": "no-store" };
 
 function bad(message: string, status = 400): Response {
   return Response.json({ ok: false, error: message }, { status });
-}
-
-/** "2026-10-07" → local midnight ms (validates the calendar date strictly). */
-function parseLocalDay(key: string): number | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
-  if (!m) return null;
-  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
-  if (Number.isNaN(d.getTime())) return null;
-  if (dateKeyOf(d.getTime()) !== key) return null; // rejects 2026-02-31
-  return d.getTime();
-}
-
-/** Local midnight of the day containing `ms`. */
-function localMidnight(ms: number): number {
-  const d = new Date(ms);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
 }
 
 export async function GET(
@@ -91,8 +74,8 @@ export async function GET(
 
   if (all) {
     const earliest = await getEmployeeFirstLog(employee.Employee_ID);
-    fromDay = localMidnight(earliest ?? now - 29 * DAY_MS);
-    toDay = localMidnight(now);
+    fromDay = startOfTodayMs(earliest ?? now - 29 * DAY_MS);
+    toDay = startOfTodayMs(now);
     const span = Math.round((toDay - fromDay) / DAY_MS) + 1;
     if (span > MAX_ALL_DAYS) {
       return bad("The employee's record history is too large to export at once.");
@@ -103,8 +86,8 @@ export async function GET(
     if (!fromKey || !toKey) {
       return bad("Provide from and to (YYYY-MM-DD), or all=1 for every record.");
     }
-    const parsedFrom = parseLocalDay(fromKey);
-    const parsedTo = parseLocalDay(toKey);
+    const parsedFrom = parseAppDateKey(fromKey);
+    const parsedTo = parseAppDateKey(toKey);
     if (parsedFrom === null || parsedTo === null) {
       return bad("from and to must be valid YYYY-MM-DD dates.");
     }

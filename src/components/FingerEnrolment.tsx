@@ -111,6 +111,7 @@ export default function FingerEnrolment() {
   const [selected, setSelected] = useState(2); // middle finger default
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [remoteBusy, setRemoteBusy] = useState(false);
   const [waking, setWaking] = useState(false);
   const [log, setLog] = useState<LogLine[]>([]);
 
@@ -264,6 +265,45 @@ export default function FingerEnrolment() {
       setWaking(false);
     }
   }, [device, pushLog]);
+
+  /* ── Queue real hardware ENROLL_FP command over ADMS ──────────── */
+  const triggerHardwareEnrol = useCallback(async () => {
+    const e = data?.employee;
+    if (!device || !e) return;
+    setRemoteBusy(true);
+    const sn = device.serialNumber || device.mac;
+    const pin = e.erpUserId.match(/\d+/)?.[0] ?? String(e.id);
+    try {
+      pushLog(
+        "cmd",
+        `→ POST /api/terminals/${device.id}/commands {enroll_fp, PIN=${pin}, FID=${selected}}`
+      );
+      const res = await fetch(`/api/terminals/${device.id}/commands`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "enroll_fp",
+          employeeId: e.id,
+          fingerIndex: selected,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        commandIds?: number[];
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+      const cmdId = json.commandIds?.[json.commandIds.length - 1] ?? 0;
+      pushLog(
+        "ok",
+        `✓ QUEUED C:${cmdId}:ENROLL_FP PIN=${pin} FID=${selected} — scan finger on ${sn}; OPERLOG will update BioBridge automatically`
+      );
+    } catch (err) {
+      pushLog("err", `✗ queue failed — ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRemoteBusy(false);
+    }
+  }, [data, device, selected, pushLog]);
 
   /* ── Save the full set through the API ────────────────────────── */
   const persist = useCallback(
@@ -677,11 +717,23 @@ export default function FingerEnrolment() {
                 type="button"
                 onClick={onCapture}
                 className="btn btn--neon"
-                disabled={busy || saving}
+                disabled={busy || saving || remoteBusy}
               >
                 {busy ? <span className="spinner" aria-hidden="true" /> : null}
                 {enrolledNow ? "Re-capture finger" : "Capture on device"}
               </button>
+              {!isVirtual && device ? (
+                <button
+                  type="button"
+                  onClick={triggerHardwareEnrol}
+                  className="btn btn--ghost"
+                  disabled={busy || saving || remoteBusy}
+                  title="Queue ADMS ENROLL_FP command to the physical terminal"
+                >
+                  {remoteBusy ? <span className="spinner" aria-hidden="true" /> : null}
+                  Trigger Hardware Enrol (ENROLL_FP)
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={onCaptureMissing}

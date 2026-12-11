@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { formatClockTime, formatLongDate } from "@/lib/format";
+import { APP_TIMEZONE, formatClockTime, formatLongDate } from "@/lib/format";
 
 /**
  * Command Center Master Clock & Sweeping Chronometer.
@@ -11,9 +11,6 @@ import { formatClockTime, formatLongDate } from "@/lib/format";
  * second needle sweep, digital time readout, and quick launch shortcuts.
  */
 export default function MasterClock() {
-  const [tz] = useState<string>(
-    () => Intl.DateTimeFormat().resolvedOptions().timeZone ?? "local"
-  );
   const [clock, setClock] = useState<{ now: Date; wraps: number } | null>(null);
 
   useEffect(() => {
@@ -39,7 +36,7 @@ export default function MasterClock() {
   const now = clock?.now ?? null;
   const time = now ? formatClockTime(now) : "--:--:--";
   const [hhmm, ss] = now ? [time.slice(0, 5), time.slice(6)] : ["--:--", "--"];
-  const secNum = now ? now.getSeconds() : 0;
+  const secNum = now ? now.getUTCSeconds() : 0;
   const radius = 38;
   const circumference = 2 * Math.PI * radius;
   const progress = (secNum / 60) * circumference;
@@ -145,13 +142,13 @@ export default function MasterClock() {
                 <span className="text-neon">:{ss}</span>
               </span>
               <span className="rounded-lg border border-neon/30 bg-neon/10 px-2 py-0.5 text-xs font-bold text-neon uppercase tracking-wider">
-                SAST
+                CAT
               </span>
             </div>
 
             <p className="mt-1 text-xs sm:text-sm font-medium tracking-wide text-muted">
               {now ? formatLongDate(now) : "Synchronising…"}
-              {now && tz ? <span className="hidden sm:inline"> · {tz}</span> : null}
+              {now ? <span className="hidden sm:inline"> · {APP_TIMEZONE}</span> : null}
             </p>
           </div>
         </div>

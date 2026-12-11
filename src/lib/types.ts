@@ -92,6 +92,10 @@ export interface TerminalRow {
   Comm_Key?: string | null;
   Timezone?: string | null;
   Direction_Mode?: TerminalDirectionMode | string | null;
+  Attlog_Stamp?: string | null;
+  Operlog_Stamp?: string | null;
+  Push_Version?: string | null;
+  Device_Info?: string | null;
   Location_Name: string;
   /** One of the company's 17 branches — "Branch 1" … "Branch 17". */
   Branch_Name: string;
@@ -104,6 +108,38 @@ export interface TerminalRow {
   Longitude: number | null;
   /** Accept radius around the centre, in metres. */
   Geofence_Radius_Meters: number | null;
+}
+
+export type DeviceCommandStatus = "Pending" | "Sent" | "Executed" | "Failed";
+
+export interface DeviceCommandRow {
+  Command_ID: number;
+  Terminal_ID: number;
+  Command_Type: string;
+  Command_Text: string;
+  Status: DeviceCommandStatus;
+  Attempts: number;
+  Return_Code: number | null;
+  Result_Payload: string | null;
+  Created_By: string | null;
+  Created_At: number;
+  Sent_At: number | null;
+  Acked_At: number | null;
+}
+
+export interface DeviceCommandDto {
+  id: number;
+  terminalId: number;
+  commandType: string;
+  commandText: string;
+  status: DeviceCommandStatus;
+  attempts: number;
+  returnCode: number | null;
+  resultPayload: string | null;
+  createdBy: string | null;
+  createdAt: number;
+  sentAt: number | null;
+  ackedAt: number | null;
 }
 
 export interface AttendanceLogRow {
@@ -157,6 +193,7 @@ export interface FeedRow {
 /** Terminal joined with today's punch counter. */
 export interface TerminalJoinedRow extends TerminalRow {
   Scans_Today: number;
+  Pending_Commands?: number;
 }
 
 /** Pending log joined with employee + terminal (ERP payload builder). */
@@ -296,6 +333,10 @@ export interface TerminalDto {
   status: TerminalStatus;
   lastPing: number | null;
   scansToday: number;
+  attlogStamp?: string | null;
+  pushVersion?: string | null;
+  deviceInfo?: string | null;
+  pendingCommands?: number;
   /** Allowed clock-in channel (Phase 15). */
   clockingMethod: ClockingMethod;
   latitude: number | null;

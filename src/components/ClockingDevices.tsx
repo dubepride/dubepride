@@ -6,6 +6,7 @@ const subscribeNoop = () => () => {};
 import { formatRelative } from "@/lib/format";
 import { methodUsesTerminal } from "@/lib/geofence";
 import type {
+  DeviceCommandDto,
   TerminalDirectionMode,
   TerminalDto,
   TerminalProtocol,
@@ -30,7 +31,7 @@ import {
 
 const BRANCHES: string[] = [];
 
-type ModalMode = "add" | "edit" | "remove" | "setup";
+type ModalMode = "add" | "edit" | "remove" | "setup" | "control";
 
 interface ModalState {
   mode: ModalMode;
@@ -424,7 +425,7 @@ function DeviceForm({
                     className={`${INPUT} font-mono`}
                     value={commKey}
                     onChange={(e) => setCommKey(e.target.value)}
-                    placeholder="0 (default)"
+                    placeholder="Webhook secret (blank/0 for ADMS)"
                     autoComplete="off"
                   />
                 </div>
@@ -812,6 +813,277 @@ function SetupGuideModal({
               {testResult.msg}
             </p>
           ) : null}
+        </div>
+
+        <div className="flex justify-end border-t border-white/[0.07] pt-3">
+          <button type="button" onClick={onClose} className="btn btn--ghost">
+            Done
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Remote hardware control & command queue modal                       */
+/* ------------------------------------------------------------------ */
+
+interface CommandsApiResponse {
+  ok: boolean;
+  terminal: {
+    id: number;
+    location: string;
+    serialNumber: string;
+    status: "Online" | "Offline";
+    lastPing: number | null;
+    protocol: TerminalProtocol;
+    pushVersion: string;
+    attlogStamp: string;
+    deviceInfo: string;
+  };
+  commands: DeviceCommandDto[];
+}
+
+function DeviceControlModal({
+  device,
+  onClose,
+  onUpdated,
+}: {
+  device: TerminalDto;
+  onClose: () => void;
+  onUpdated: () => void;
+}) {
+  const { data, refresh } = usePoll<CommandsApiResponse>(
+    `/api/terminals/${device.id}/commands`,
+    3000
+  );
+  const [runningAction, setRunningAction] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const term = data?.terminal;
+  const commands = data?.commands ?? [];
+  const sn = term?.serialNumber || device.serialNumber || device.mac;
+  const status = term?.status ?? device.status;
+  const lastPing = term?.lastPing ?? device.lastPing;
+  const pushVersion = term?.pushVersion || device.pushVersion || "2.x";
+  const attlogStamp = term?.attlogStamp || device.attlogStamp || "0";
+  const deviceInfo = term?.deviceInfo || device.deviceInfo || "";
+
+  async function sendAction(action: string, label: string) {
+    setRunningAction(action);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/terminals/${device.id}/commands`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        queued?: number;
+        commandIds?: number[];
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+      setNotice({
+        ok: true,
+        msg: `${label} queued (${json.queued ?? 1} command${(json.queued ?? 1) === 1 ? "" : "s"}). Terminal will pick it up on its next /iclock/getrequest heartbeat.`,
+      });
+      refresh();
+      onUpdated();
+    } catch (err) {
+      setNotice({
+        ok: false,
+        msg: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRunningAction(null);
+    }
+  }
+
+  return (
+    <ModalShell
+      title={`Hardware Control & Command Queue — ${device.location}`}
+      subtitle={`Protocol: ${device.protocol || "ADMS"} · SN: ${sn} · Branch: ${device.branch || "Unassigned"}`}
+      onClose={onClose}
+      width="max-w-3xl"
+    >
+      <div className="space-y-4 px-5 py-5">
+        {/* Live Telemetry Bar */}
+        <div className="grid gap-3 sm:grid-cols-4">
+          <div className="glass-inset rounded-xl p-3">
+            <span className="text-[10px] font-bold tracking-[0.14em] text-muted uppercase">
+              Connection
+            </span>
+            <p className="mt-1 flex items-center gap-1.5 font-mono text-xs text-ink">
+              <span
+                className={`status-dot ${status === "Online" ? "status-dot--on" : "status-dot--off"}`}
+              />
+              {status}
+            </p>
+            <p className="mt-0.5 font-mono text-[10px] text-muted">
+              {lastPing ? formatRelative(lastPing) : "never pinged"}
+            </p>
+          </div>
+          <div className="glass-inset rounded-xl p-3">
+            <span className="text-[10px] font-bold tracking-[0.14em] text-muted uppercase">
+              ADMS Push Ver
+            </span>
+            <p className="mt-1 font-mono text-xs text-ink">{pushVersion}</p>
+            <p className="mt-0.5 font-mono text-[10px] text-muted">TZ: {device.timezone || "Africa/Harare"}</p>
+          </div>
+          <div className="glass-inset rounded-xl p-3">
+            <span className="text-[10px] font-bold tracking-[0.14em] text-muted uppercase">
+              ATTLOG Stamp
+            </span>
+            <p className="mt-1 truncate font-mono text-xs text-neon">{attlogStamp}</p>
+            <p className="mt-0.5 text-[10px] text-muted">Dedup checkpoint</p>
+          </div>
+          <div className="glass-inset rounded-xl p-3">
+            <span className="text-[10px] font-bold tracking-[0.14em] text-muted uppercase">
+              Hardware Info
+            </span>
+            <p className="mt-1 truncate font-mono text-[11px] text-ink" title={deviceInfo}>
+              {deviceInfo || "Run Pull Info"}
+            </p>
+          </div>
+        </div>
+
+        {/* Remote Action Buttons */}
+        <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4">
+          <p className="text-[11px] font-bold tracking-[0.16em] text-neon uppercase">
+            Remote Hardware Actions
+          </p>
+          <p className="mt-0.5 text-[11px] text-muted">
+            Commands are delivered automatically when the terminal polls{" "}
+            <code className="font-mono text-ink">/iclock/getrequest</code> (typically every 10–30s).
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={runningAction !== null}
+              onClick={() => sendAction("unlock_door", "Door Unlock (AC_UNLOCK)")}
+              className="btn btn--neon text-xs"
+            >
+              Unlock Door
+            </button>
+            <button
+              type="button"
+              disabled={runningAction !== null}
+              onClick={() => sendAction("sync_all_users", "Staff Sync")}
+              className="btn btn--ghost text-xs"
+            >
+              Sync Staff to Device
+            </button>
+            <button
+              type="button"
+              disabled={runningAction !== null}
+              onClick={() => sendAction("info", "Device Info Request")}
+              className="btn btn--ghost text-xs"
+            >
+              Pull Device Info
+            </button>
+            <button
+              type="button"
+              disabled={runningAction !== null}
+              onClick={() => sendAction("check", "Log Check")}
+              className="btn btn--ghost text-xs"
+            >
+              Force Log Sync
+            </button>
+            <button
+              type="button"
+              disabled={runningAction !== null}
+              onClick={() => sendAction("pull_logs", "Full Log Re-sync")}
+              className="btn btn--ghost text-xs"
+            >
+              Re-sync All Logs
+            </button>
+            <button
+              type="button"
+              disabled={runningAction !== null}
+              onClick={() => sendAction("reboot", "Terminal Reboot")}
+              className="btn btn--ghost text-xs"
+              style={{ color: "#ff5252" }}
+            >
+              Reboot Terminal
+            </button>
+          </div>
+
+          {notice ? (
+            <p
+              className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+                notice.ok
+                  ? "border-neon/40 bg-neon/10 text-neon"
+                  : "border-danger/40 bg-danger/10 text-danger"
+              }`}
+            >
+              {notice.msg}
+            </p>
+          ) : null}
+        </div>
+
+        {/* Queue History */}
+        <div className="overflow-hidden rounded-xl border border-white/[0.08]">
+          <div className="flex items-center justify-between border-b border-white/[0.07] bg-white/[0.02] px-4 py-2.5">
+            <span className="text-[11px] font-bold tracking-[0.14em] text-ink uppercase">
+              Recent Command Queue
+            </span>
+            <span className="font-mono text-[10px] text-muted">
+              {commands.length} RECORDED
+            </span>
+          </div>
+          {commands.length === 0 ? (
+            <p className="px-4 py-6 text-center text-xs text-muted">
+              No commands queued for this terminal yet.
+            </p>
+          ) : (
+            <div className="scroll-thin max-h-64 overflow-y-auto overflow-x-auto">
+              <table className="w-full min-w-[600px] border-collapse text-left text-xs">
+                <thead className="tbl-head">
+                  <tr>
+                    <th>ID</th>
+                    <th>Type</th>
+                    <th>Command Frame</th>
+                    <th>Status</th>
+                    <th>Return</th>
+                    <th>Updated</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {commands.map((c) => {
+                    const chipClass =
+                      c.status === "Executed"
+                        ? "chip--neon"
+                        : c.status === "Failed"
+                          ? "chip--danger"
+                          : c.status === "Sent"
+                            ? "chip--muted"
+                            : "chip--warn";
+                    return (
+                      <tr key={c.id} className="tbl-row">
+                        <td className="font-mono text-muted">#{c.id}</td>
+                        <td className="font-semibold text-ink">{c.commandType}</td>
+                        <td className="max-w-[240px] truncate font-mono text-[11px] text-muted" title={c.commandText}>
+                          C:{c.id}:{c.commandText}
+                        </td>
+                        <td>
+                          <span className={`chip ${chipClass}`}>{c.status}</span>
+                        </td>
+                        <td className="font-mono text-muted">
+                          {c.returnCode !== null ? c.returnCode : "—"}
+                        </td>
+                        <td className="font-mono text-[11px] text-muted">
+                          {formatRelative(c.ackedAt ?? c.sentAt ?? c.createdAt)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end border-t border-white/[0.07] pt-3">
@@ -1262,9 +1534,22 @@ export default function ClockingDevices() {
                                             disabled={pingingId === d.id}
                                             className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-semibold text-muted transition hover:border-neon/40 hover:text-neon"
                                             onClick={() => quickPingDevice(d)}
-                                            title="Send simulated heartbeat to mark Online"
+                                            title="Test bridge /iclock/cdata gateway locally with this SN"
                                           >
-                                            {pingingId === d.id ? "Pinging…" : "Test Ping"}
+                                            {pingingId === d.id ? "Testing…" : "Test Gateway"}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-semibold text-ink transition hover:border-neon/40 hover:text-neon"
+                                            onClick={() => setModal({ mode: "control", device: d })}
+                                            title="Door unlock, staff sync & live ADMS command queue"
+                                          >
+                                            Control
+                                            {(d.pendingCommands ?? 0) > 0 ? (
+                                              <span className="rounded-full bg-warn/20 px-1.5 py-px font-mono text-[9px] text-warn">
+                                                {d.pendingCommands}
+                                              </span>
+                                            ) : null}
                                           </button>
                                           <button
                                             type="button"
@@ -1324,6 +1609,15 @@ export default function ClockingDevices() {
           device={modal.device}
           onClose={() => setModal(null)}
           onTested={() => refresh()}
+        />
+      ) : null}
+
+      {modal?.mode === "control" && modal.device ? (
+        <DeviceControlModal
+          key={`control-${modal.device.id}`}
+          device={modal.device}
+          onClose={() => setModal(null)}
+          onUpdated={() => refresh()}
         />
       ) : null}
 

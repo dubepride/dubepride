@@ -20,7 +20,7 @@
 import type { NextRequest } from "next/server";
 import { requireAdmin } from "@/lib/auth";
 import { getEmployeeLogs, listEmployees } from "@/lib/db";
-import { dateKeyOf } from "@/lib/format";
+import { dateKeyOf, parseAppDateKey } from "@/lib/format";
 import { addDays, buildDay } from "@/lib/timesheet";
 import type {
   EmployeePunchRow,
@@ -37,16 +37,6 @@ const NO_STORE = { "Cache-Control": "no-store" };
 
 function bad(message: string, status = 400): Response {
   return Response.json({ ok: false, error: message }, { status });
-}
-
-/** "2026-10-07" → local midnight ms (validates the calendar date strictly). */
-function parseLocalDay(key: string): number | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
-  if (!m) return null;
-  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
-  if (Number.isNaN(d.getTime())) return null;
-  if (dateKeyOf(d.getTime()) !== key) return null; // rejects 2026-02-31
-  return d.getTime();
 }
 
 /** TimesheetDay → wire shape (drops the full punch list, keeps the count). */
@@ -77,8 +67,8 @@ export async function GET(request: NextRequest): Promise<Response> {
   const fromKey = params.get("from")?.trim() || defaultFromKey;
   const toKey = params.get("to")?.trim() || dateKeyOf(now);
 
-  const fromDay = parseLocalDay(fromKey);
-  const toDay = parseLocalDay(toKey);
+  const fromDay = parseAppDateKey(fromKey);
+  const toDay = parseAppDateKey(toKey);
   if (fromDay === null || toDay === null) {
     return bad("from and to must be valid YYYY-MM-DD dates.");
   }

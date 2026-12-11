@@ -2,7 +2,7 @@
   "expo": {
     "name": "BioBridge Mobile",
     "slug": "biobridge-mobile",
-    "version": "1.3.1",
+    "version": "1.3.2",
     "orientation": "portrait",
     "scheme": "biobridge",
     "icon": "./assets/icon.png",
@@ -18,7 +18,7 @@
     },
     "android": {
       "package": "com.mineeazy.mobileclocking",
-      "versionCode": 5,
+      "versionCode": 6,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0a0a0a",

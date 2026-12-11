@@ -18,6 +18,11 @@
  */
 
 export async function register() {
+  // Default process TZ to Zimbabwe Time (Africa/Harare) if host env omitted it.
+  if (!process.env.TZ) {
+    process.env.TZ = "Africa/Harare";
+  }
+
   // Only the Node.js runtime owns the database and the timers.
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
 
